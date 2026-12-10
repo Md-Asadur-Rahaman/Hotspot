@@ -35,32 +35,67 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      # 3. Verify Android SDK
-      - name: Verify Android SDK
+      # 3. Setup Android SDK tools
+      - name: Setup Android SDK Tools
         shell: bash
         run: |
           set -euo pipefail
 
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
-          echo "Checking Android SDK..."
+          echo "Using Android SDK: $SDK"
 
-          test -d "$SDK" || {
-            echo "ERROR: Android SDK not found."
-            exit 1
-          }
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
-          test -d "$SDK/platforms/android-36" || {
-            echo "ERROR: Android SDK Platform 36 is missing."
-            exit 1
-          }
+          if [ -f "$SDKMANAGER" ]; then
+            echo "Using preinstalled sdkmanager."
+          else
+            echo "Installing Android command-line tools..."
+
+            cd "$RUNNER_TEMP"
+
+            curl -fL \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              -o android-command-tools.zip
+
+            mkdir -p "$RUNNER_TEMP/android-cli"
+
+            unzip -q android-command-tools.zip \
+              -d "$RUNNER_TEMP/android-cli"
+
+            SDKMANAGER="$RUNNER_TEMP/android-cli/cmdline-tools/bin/sdkmanager"
+
+            test -f "$SDKMANAGER" || {
+              echo "ERROR: sdkmanager installation failed."
+              exit 1
+            }
+          fi
 
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
-          echo "Android SDK verified."
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
 
-      # 4. Verify Android project files
+      # 4. Install SDK components
+      - name: Install Android SDK Components
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | bash "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --licenses || true
+
+          bash "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+          echo "Android SDK components installed."
+
+      # 5. Verify project
       - name: Verify Android Project
         shell: bash
         run: |
@@ -81,11 +116,11 @@ jobs:
             exit 1
           }
 
-          chmod +x gradlew
+          chmod +x ./gradlew
 
           echo "Android project verified."
 
-      # 5. Check required signing secrets
+      # 6. Check signing secrets
       - name: Check Keystore Secrets
         shell: bash
         env:
@@ -118,7 +153,7 @@ jobs:
 
           echo "All signing secrets are available."
 
-      # 6. Restore Keystore and detect its actual type
+      # 7. Restore Keystore and detect type
       - name: Restore Release Keystore
         shell: bash
         env:
@@ -138,41 +173,58 @@ jobs:
             base64 --decode > "$KEYSTORE"
 
           test -s "$KEYSTORE" || {
-            echo "ERROR: Keystore is empty or missing."
+            echo "ERROR: Keystore file is empty."
             exit 1
           }
 
-          echo "Checking Keystore..."
+          # Read the complete Keystore information.
+          # Do not pass -alias when detecting its type.
+          echo "Detecting Keystore type..."
 
           KEYSTORE_INFO="$(
-            keytool -list -v \
+            LC_ALL=C keytool -list -v \
               -keystore "$KEYSTORE" \
-              -storepass "$STORE_PASS" \
-              -alias "$KEY_ALIAS"
+              -storepass "$STORE_PASS"
           )"
 
           STORE_TYPE="$(
             printf '%s\n' "$KEYSTORE_INFO" |
-              awk -F': ' '/^Keystore type:/ {
+              awk -F': *' '/^Keystore type:/ {
                 print $2
                 exit
-              }'
+              }' |
+              tr -d '\r' |
+              tr '[:lower:]' '[:upper:]'
           )"
+
+          if [[ -z "$STORE_TYPE" ]]; then
+            echo "ERROR: Could not detect Keystore type."
+            printf '%s\n' "$KEYSTORE_INFO" |
+              grep -i "keystore" || true
+            exit 1
+          fi
 
           if [[ "$STORE_TYPE" != "JKS" &&
                 "$STORE_TYPE" != "PKCS12" ]]; then
-            echo "ERROR: Unsupported Keystore type."
+            echo "ERROR: Unsupported Keystore type: $STORE_TYPE"
             exit 1
           fi
 
           echo "Detected Keystore type: $STORE_TYPE"
 
+          # Verify the configured alias.
+          keytool -list \
+            -keystore "$KEYSTORE" \
+            -storetype "$STORE_TYPE" \
+            -storepass "$STORE_PASS" \
+            -alias "$KEY_ALIAS" >/dev/null
+
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
           echo "ANDROID_KEYSTORE_TYPE=$STORE_TYPE" >> "$GITHUB_ENV"
 
-          echo "Keystore restored successfully."
+          echo "Keystore restored and verified."
 
-      # 7. Verify private key password before building
+      # 8. Verify Private Key password
       - name: Verify Private Key Password
         shell: bash
         env:
@@ -182,37 +234,31 @@ jobs:
         run: |
           set -euo pipefail
 
-          KEYSTORE="$ANDROID_KEYSTORE_PATH"
           CSR="$RUNNER_TEMP/hotspot-validation.csr"
 
-          test -s "$KEYSTORE" || {
+          test -s "$ANDROID_KEYSTORE_PATH" || {
             echo "ERROR: Keystore file not found."
             exit 1
           }
 
-          echo "Verifying private key access..."
+          echo "Testing private key access..."
 
-          if ! keytool -certreq \
-              -keystore "$KEYSTORE" \
-              -storetype "$ANDROID_KEYSTORE_TYPE" \
-              -storepass "$STORE_PASS" \
-              -alias "$KEY_ALIAS" \
-              -keypass "$KEY_PASS" \
-              -file "$CSR"; then
-
-            echo "ERROR: Private key password verification failed."
-            echo "Check KEYSTORE_PASSWORD, KEY_PASSWORD and KEY_ALIAS."
-            exit 1
-          fi
+          keytool -certreq \
+            -keystore "$ANDROID_KEYSTORE_PATH" \
+            -storetype "$ANDROID_KEYSTORE_TYPE" \
+            -storepass "$STORE_PASS" \
+            -alias "$KEY_ALIAS" \
+            -keypass "$KEY_PASS" \
+            -file "$CSR"
 
           test -s "$CSR" || {
-            echo "ERROR: Private key verification did not produce a CSR."
+            echo "ERROR: Private key verification failed."
             exit 1
           }
 
           echo "SUCCESS: Private key password verified."
 
-      # 8. Build signed Release APK
+      # 9. Build signed release APK
       - name: Build Hotspot Release APK
         shell: bash
         env:
@@ -226,16 +272,16 @@ jobs:
 
           test -s "$ANDROID_KEYSTORE_PATH"
 
-          echo "Keystore path verified."
           echo "Keystore type: $ANDROID_KEYSTORE_TYPE"
+          echo "Starting Gradle release build..."
 
           ./gradlew clean assembleRelease \
             --no-daemon \
             --stacktrace
 
-          echo "Release APK build completed."
+          echo "Release build completed."
 
-      # 9. Verify APK signature
+      # 10. Verify APK signature
       - name: Verify APK Signatures
         shell: bash
         run: |
@@ -244,7 +290,7 @@ jobs:
           APK_DIR="app/build/outputs/apk/release"
 
           test -d "$APK_DIR" || {
-            echo "ERROR: APK output directory not found."
+            echo "ERROR: Release APK directory not found."
             exit 1
           }
 
@@ -256,7 +302,7 @@ jobs:
           )
 
           if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "ERROR: No Release APK generated."
+            echo "ERROR: No release APK generated."
             exit 1
           fi
 
@@ -272,19 +318,19 @@ jobs:
           }
 
           for APK in "${APKS[@]}"; do
-            echo "Verifying APK signature..."
+            echo "Verifying: $APK"
 
             "$APKSIGNER" verify \
               --verbose \
               --print-certs \
               "$APK"
 
-            echo "APK signature verified."
+            echo "Signature verified."
           done
 
-          echo "All APK signatures are valid."
+          echo "All APK signatures verified."
 
-      # 10. Upload signed APK
+      # 11. Upload signed APK
       - name: Upload Hotspot Signed APK
         uses: actions/upload-artifact@v4
         with:
@@ -293,7 +339,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 11. Build summary
+      # 12. Build summary
       - name: Build Summary
         if: success()
         shell: bash
