@@ -1,3 +1,4 @@
+
 name: Build Hotspot Signed APK
 
 on:
@@ -32,8 +33,8 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      # 3. Locate Android SDK and sdkmanager
-      - name: Setup Android SDK Tools
+      # 3. Setup Android SDK
+      - name: Setup Android SDK
         shell: bash
         run: |
           set -euo pipefail
@@ -42,95 +43,59 @@ jobs:
 
           echo "Using Android SDK: $SDK"
 
-          mkdir -p "$RUNNER_TEMP/android-cli"
-
           SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
-          # Use the SDK manager already installed on GitHub's runner.
-          if [ -f "$SDKMANAGER" ]; then
-            echo "Using preinstalled sdkmanager."
-          else
-            echo "Preinstalled sdkmanager not found. Installing into runner temp."
-
-            cd "$RUNNER_TEMP"
-
-            curl -fL \
-              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
-              -o android-command-tools.zip
-
-            mkdir -p "$RUNNER_TEMP/android-cli"
-
-            unzip -q android-command-tools.zip \
-              -d "$RUNNER_TEMP/android-cli"
-
-            SDKMANAGER="$RUNNER_TEMP/android-cli/cmdline-tools/bin/sdkmanager"
-
-            test -f "$SDKMANAGER" || {
-              echo "ERROR: sdkmanager installation failed."
-              exit 1
-            }
+          if [ ! -f "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found: $SDKMANAGER"
+            exit 1
           fi
 
-          # Do not chmod files inside the preinstalled Android SDK.
-          # Run sdkmanager through bash to avoid permission errors.
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
           echo "$SDK/platform-tools" >> "$GITHUB_PATH"
 
-          echo "Android SDK tools are ready."
-
-      # 4. Install required Android SDK components
+      # 4. Install Android SDK components
       - name: Install Android SDK Components
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Accepting Android SDK licenses..."
-
           yes | bash "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
             --licenses || true
 
-          echo "Installing Android SDK packages..."
-
           bash "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
-            "platforms;android-34" \
-            "platforms;android-35" \
             "platforms;android-36" \
-            "build-tools;34.0.0" \
-            "build-tools;35.0.0" \
             "build-tools;36.0.0"
 
-          echo "Android SDK components installed."
-
-      # 5. Verify Android project files
+      # 5. Verify Android project
       - name: Verify Android Project
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ ! -f "gradlew" ]; then
-            echo "ERROR: gradlew is missing from the repository root."
+          test -f gradlew || {
+            echo "ERROR: gradlew is missing."
             exit 1
-          fi
+          }
 
-          if [ ! -f "settings.gradle" ] && [ ! -f "settings.gradle.kts" ]; then
+          test -f settings.gradle.kts -o -f settings.gradle || {
             echo "ERROR: Gradle settings file is missing."
             exit 1
-          fi
+          }
 
-          if [ ! -f "app/build.gradle" ] && [ ! -f "app/build.gradle.kts" ]; then
-            echo "ERROR: app/build.gradle or app/build.gradle.kts is missing."
+          test -f app/build.gradle.kts -o -f app/build.gradle || {
+            echo "ERROR: App Gradle file is missing."
             exit 1
-          fi
+          }
 
-          chmod +x ./gradlew
+          chmod +x gradlew
 
-          echo "Android project files verified."
+          echo "Android project verified."
 
       # 6. Check signing secrets
       - name: Check Keystore Secrets
@@ -144,28 +109,28 @@ jobs:
           set -euo pipefail
 
           test -n "$STORE_B64" || {
-            echo "ERROR: Missing KEYSTORE_BASE64 secret."
+            echo "ERROR: KEYSTORE_BASE64 secret is missing."
             exit 1
           }
 
           test -n "$STORE_PASS" || {
-            echo "ERROR: Missing KEYSTORE_PASSWORD secret."
+            echo "ERROR: KEYSTORE_PASSWORD secret is missing."
             exit 1
           }
 
           test -n "$KEY_ALIAS" || {
-            echo "ERROR: Missing KEY_ALIAS secret."
+            echo "ERROR: KEY_ALIAS secret is missing."
             exit 1
           }
 
           test -n "$KEY_PASS" || {
-            echo "ERROR: Missing KEY_PASSWORD secret."
+            echo "ERROR: KEY_PASSWORD secret is missing."
             exit 1
           }
 
           echo "All signing secrets are available."
 
-      # 7. Restore and verify the existing keystore
+      # 7. Restore Keystore to the exact path expected by Gradle
       - name: Restore Release Keystore
         shell: bash
         env:
@@ -175,12 +140,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          KEYSTORE="$RUNNER_TEMP/hotspot-release.jks"
+          KEYSTORE="app/release-key.jks"
+
+          mkdir -p app
 
           printf '%s' "$STORE_B64" | base64 --decode > "$KEYSTORE"
 
           test -s "$KEYSTORE" || {
-            echo "ERROR: Keystore file is empty or invalid."
+            echo "ERROR: Keystore file is empty."
             exit 1
           }
 
@@ -189,29 +156,26 @@ jobs:
             -storepass "$STORE_PASS" \
             -alias "$KEY_ALIAS" >/dev/null
 
-          echo "ANDROID_KEYSTORE_FILE=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "Keystore successfully restored and verified."
+          echo "Gradle signing file: $KEYSTORE"
 
-          echo "Existing release keystore restored and verified."
-
-      # 8. Build release APK
+      # 8. Build signed release APK
       - name: Build Hotspot Release APK
         shell: bash
         env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
-          echo "Starting Gradle release build..."
+          test -s app/release-key.jks
 
           ./gradlew clean assembleRelease \
             --no-daemon \
             --stacktrace
 
-          echo "Gradle release build completed."
-
-      # 9. Verify APK files and signatures
+      # 9. Verify generated APK and signature
       - name: Verify APK Signatures
         shell: bash
         run: |
@@ -219,17 +183,17 @@ jobs:
 
           APK_DIR="app/build/outputs/apk/release"
 
-          if [ ! -d "$APK_DIR" ]; then
-            echo "ERROR: Release APK directory was not created."
+          test -d "$APK_DIR" || {
+            echo "ERROR: Release APK directory not found."
             exit 1
-          fi
+          }
 
           mapfile -t APKS < <(
             find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" | sort
           )
 
           if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "ERROR: No release APK was generated."
+            echo "ERROR: No APK generated."
             exit 1
           fi
 
@@ -238,25 +202,23 @@ jobs:
               -type f -name apksigner | sort -V | tail -n 1
           )"
 
-          if [ -z "$APKSIGNER" ]; then
-            echo "ERROR: apksigner was not found."
+          test -n "$APKSIGNER" || {
+            echo "ERROR: apksigner not found."
             exit 1
-          fi
+          }
 
           for APK in "${APKS[@]}"; do
-            echo "Verifying: $APK"
+            echo "Checking $APK"
 
             "$APKSIGNER" verify \
               --verbose \
               --print-certs \
               "$APK"
 
-            echo "Signature verified: $APK"
+            echo "Signature verified."
           done
 
-          echo "All release APK signatures verified."
-
-      # 10. Upload signed APK files
+      # 10. Upload signed APK
       - name: Upload Hotspot Signed APK
         uses: actions/upload-artifact@v4
         with:
@@ -273,5 +235,5 @@ jobs:
           echo "=================================="
           echo "HOTSPOT APK BUILD SUCCESSFUL"
           echo "=================================="
-          echo "Signed APK uploaded as:"
+          echo "Signed APK artifact:"
           echo "Hotspot-Signed-Release-APK"
