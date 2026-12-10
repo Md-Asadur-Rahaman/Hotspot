@@ -1,5 +1,5 @@
 
-name: Build Hotspot Signed APK
+name: Build Hotspot Debug APK
 
 on:
   workflow_dispatch:
@@ -13,16 +13,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: hotspot-signed-build
+  group: hotspot-debug-build
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Signed Android APK
+    name: Build Debug Android APK
     runs-on: ubuntu-latest
 
     steps:
-
       # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -35,67 +34,7 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      # 3. Setup Android SDK tools
-      - name: Setup Android SDK Tools
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-
-          echo "Using Android SDK: $SDK"
-
-          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ -f "$SDKMANAGER" ]; then
-            echo "Using preinstalled sdkmanager."
-          else
-            echo "Installing Android command-line tools..."
-
-            cd "$RUNNER_TEMP"
-
-            curl -fL \
-              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
-              -o android-command-tools.zip
-
-            mkdir -p "$RUNNER_TEMP/android-cli"
-
-            unzip -q android-command-tools.zip \
-              -d "$RUNNER_TEMP/android-cli"
-
-            SDKMANAGER="$RUNNER_TEMP/android-cli/cmdline-tools/bin/sdkmanager"
-
-            test -f "$SDKMANAGER" || {
-              echo "ERROR: sdkmanager installation failed."
-              exit 1
-            }
-          fi
-
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-
-      # 4. Install SDK components
-      - name: Install Android SDK Components
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          yes | bash "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            --licenses || true
-
-          bash "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
-
-          echo "Android SDK components installed."
-
-      # 5. Verify project
+      # 3. Verify Android project and SDK
       - name: Verify Android Project
         shell: bash
         run: |
@@ -116,181 +55,75 @@ jobs:
             exit 1
           }
 
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          test -d "$SDK" || {
+            echo "ERROR: Android SDK not found."
+            exit 1
+          }
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
           chmod +x ./gradlew
 
           echo "Android project verified."
 
-      # 6. Check signing secrets
-      - name: Check Keystore Secrets
+      # 4. Install missing Android SDK components
+      - name: Install Android SDK Components
         shell: bash
-        env:
-          STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
-          test -n "$STORE_B64" || {
-            echo "ERROR: KEYSTORE_BASE64 is missing."
-            exit 1
-          }
+          SDK="$ANDROID_HOME"
 
-          test -n "$STORE_PASS" || {
-            echo "ERROR: KEYSTORE_PASSWORD is missing."
-            exit 1
-          }
+          if [ ! -d "$SDK/platforms/android-36" ] ||
+             [ ! -d "$SDK/build-tools/36.0.0" ]; then
 
-          test -n "$KEY_ALIAS" || {
-            echo "ERROR: KEY_ALIAS is missing."
-            exit 1
-          }
+            SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
-          test -n "$KEY_PASS" || {
-            echo "ERROR: KEY_PASSWORD is missing."
-            exit 1
-          }
+            test -f "$SDKMANAGER" || {
+              echo "ERROR: sdkmanager is missing."
+              exit 1
+            }
 
-          echo "All signing secrets are available."
+            yes | bash "$SDKMANAGER" \
+              --sdk_root="$SDK" \
+              --licenses || true
 
-      # 7. Restore Keystore and detect type
-      - name: Restore Release Keystore
-        shell: bash
-        env:
-          STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-        run: |
-          set -euo pipefail
-
-          KEYSTORE="$GITHUB_WORKSPACE/app/release-key.jks"
-
-          mkdir -p "$GITHUB_WORKSPACE/app"
-
-          echo "Restoring Keystore..."
-
-          printf '%s' "$STORE_B64" |
-            base64 --decode > "$KEYSTORE"
-
-          test -s "$KEYSTORE" || {
-            echo "ERROR: Keystore file is empty."
-            exit 1
-          }
-
-          # Read the complete Keystore information.
-          # Do not pass -alias when detecting its type.
-          echo "Detecting Keystore type..."
-
-          KEYSTORE_INFO="$(
-            LC_ALL=C keytool -list -v \
-              -keystore "$KEYSTORE" \
-              -storepass "$STORE_PASS"
-          )"
-
-          STORE_TYPE="$(
-            printf '%s\n' "$KEYSTORE_INFO" |
-              awk -F': *' '/^Keystore type:/ {
-                print $2
-                exit
-              }' |
-              tr -d '\r' |
-              tr '[:lower:]' '[:upper:]'
-          )"
-
-          if [[ -z "$STORE_TYPE" ]]; then
-            echo "ERROR: Could not detect Keystore type."
-            printf '%s\n' "$KEYSTORE_INFO" |
-              grep -i "keystore" || true
-            exit 1
+            bash "$SDKMANAGER" \
+              --sdk_root="$SDK" \
+              "platform-tools" \
+              "platforms;android-36" \
+              "build-tools;36.0.0"
           fi
 
-          if [[ "$STORE_TYPE" != "JKS" &&
-                "$STORE_TYPE" != "PKCS12" ]]; then
-            echo "ERROR: Unsupported Keystore type: $STORE_TYPE"
-            exit 1
-          fi
+          echo "Android SDK components verified."
 
-          echo "Detected Keystore type: $STORE_TYPE"
-
-          # Verify the configured alias.
-          keytool -list \
-            -keystore "$KEYSTORE" \
-            -storetype "$STORE_TYPE" \
-            -storepass "$STORE_PASS" \
-            -alias "$KEY_ALIAS" >/dev/null
-
-          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
-          echo "ANDROID_KEYSTORE_TYPE=$STORE_TYPE" >> "$GITHUB_ENV"
-
-          echo "Keystore restored and verified."
-
-      # 8. Verify Private Key password
-      - name: Verify Private Key Password
+      # 5. Build Debug APK (No Release Keystore needed)
+      - name: Build Hotspot Debug APK
         shell: bash
-        env:
-          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           set -euo pipefail
 
-          CSR="$RUNNER_TEMP/hotspot-validation.csr"
+          echo "Starting Hotspot Debug APK build..."
 
-          test -s "$ANDROID_KEYSTORE_PATH" || {
-            echo "ERROR: Keystore file not found."
-            exit 1
-          }
-
-          echo "Testing private key access..."
-
-          keytool -certreq \
-            -keystore "$ANDROID_KEYSTORE_PATH" \
-            -storetype "$ANDROID_KEYSTORE_TYPE" \
-            -storepass "$STORE_PASS" \
-            -alias "$KEY_ALIAS" \
-            -keypass "$KEY_PASS" \
-            -file "$CSR"
-
-          test -s "$CSR" || {
-            echo "ERROR: Private key verification failed."
-            exit 1
-          }
-
-          echo "SUCCESS: Private key password verified."
-
-      # 9. Build signed release APK
-      - name: Build Hotspot Release APK
-        shell: bash
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-
-          echo "Checking signing configuration..."
-
-          test -s "$ANDROID_KEYSTORE_PATH"
-
-          echo "Keystore type: $ANDROID_KEYSTORE_TYPE"
-          echo "Starting Gradle release build..."
-
-          ./gradlew clean assembleRelease \
+          ./gradlew clean assembleDebug \
             --no-daemon \
             --stacktrace
 
-          echo "Release build completed."
+          echo "Debug APK build completed."
 
-      # 10. Verify APK signature
-      - name: Verify APK Signatures
+      # 6. Verify Debug APK
+      - name: Verify Debug APK
         shell: bash
         run: |
           set -euo pipefail
 
-          APK_DIR="app/build/outputs/apk/release"
+          APK_DIR="app/build/outputs/apk/debug"
 
           test -d "$APK_DIR" || {
-            echo "ERROR: Release APK directory not found."
+            echo "ERROR: Debug APK directory not found."
             exit 1
           }
 
@@ -302,7 +135,7 @@ jobs:
           )
 
           if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "ERROR: No release APK generated."
+            echo "ERROR: No Debug APK was generated."
             exit 1
           fi
 
@@ -313,7 +146,7 @@ jobs:
           )"
 
           test -n "$APKSIGNER" || {
-            echo "ERROR: apksigner not found."
+            echo "ERROR: apksigner was not found."
             exit 1
           }
 
@@ -325,26 +158,25 @@ jobs:
               --print-certs \
               "$APK"
 
-            echo "Signature verified."
+            echo "Debug APK signature verified."
           done
 
-          echo "All APK signatures verified."
-
-      # 11. Upload signed APK
-      - name: Upload Hotspot Signed APK
+      # 7. Upload Debug APK
+      - name: Upload Hotspot Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: Hotspot-Signed-Release-APK
-          path: app/build/outputs/apk/release/*.apk
+          name: Hotspot-Debug-APK
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
 
-      # 12. Build summary
+      # 8. Build summary
       - name: Build Summary
         if: success()
         shell: bash
         run: |
-          echo "======================================"
-          echo "HOTSPOT SIGNED APK BUILD SUCCESSFUL"
-          echo "======================================"
-          echo "Artifact: Hotspot-Signed-Release-APK"
+          echo "===================================="
+          echo "HOTSPOT DEBUG APK BUILD SUCCESSFUL"
+          echo "===================================="
+          echo "Artifact: Hotspot-Debug-APK"
+          echo "Build type: Debug"
