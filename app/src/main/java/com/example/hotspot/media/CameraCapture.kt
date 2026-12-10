@@ -1,4 +1,3 @@
-
 package com.example.hotspot.media
 
 import android.content.Context
@@ -11,7 +10,6 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.weight
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,10 +23,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.File
 
-/**
- * CameraX preview surface.
- * Invoke only after CAMERA permission is granted.
- */
+/** CameraX preview surface; invoke only after CAMERA permission is granted. */
 @Composable
 fun HotspotCameraPreview(
     modifier: Modifier = Modifier,
@@ -37,7 +32,6 @@ fun HotspotCameraPreview(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -51,30 +45,21 @@ fun HotspotCameraPreview(
         providerFuture.addListener({
             runCatching {
                 val provider = providerFuture.get()
-
-                val preview = Preview.Builder()
-                    .build()
-                    .also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
-
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
                 val capture = ImageCapture.Builder()
-                    .setCaptureMode(
-                        ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    )
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .build()
 
                 provider.unbindAll()
-
                 provider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
                     capture
                 )
-
                 previewView.tag = capture
-
             }.onFailure {
                 onError(it.message ?: "Camera unavailable")
             }
@@ -95,9 +80,7 @@ fun HotspotCameraPreview(
     )
 }
 
-/**
- * Captures a photo and saves it in the application cache directory.
- */
+/** Captures a photo and saves it in the application cache directory. */
 fun captureCameraPhoto(
     context: Context,
     previewView: PreviewView,
@@ -114,14 +97,12 @@ fun captureCameraPhoto(
         context.cacheDir,
         "photo-${System.currentTimeMillis()}.jpg"
     )
-
     val options = ImageCapture.OutputFileOptions.Builder(file).build()
 
     capture.takePicture(
         options,
         ContextCompat.getMainExecutor(context),
         object : ImageCapture.OnImageSavedCallback {
-
             override fun onImageSaved(
                 outputFileResults: ImageCapture.OutputFileResults
             ) {
@@ -130,18 +111,13 @@ fun captureCameraPhoto(
 
             override fun onError(exception: ImageCaptureException) {
                 file.delete()
-                onError(
-                    exception.message ?: "Photo capture failed"
-                )
+                onError(exception.message ?: "Photo capture failed")
             }
         }
     )
 }
 
-/**
- * In-app camera panel with a capture action.
- * Caller handles permission and sending the saved file.
- */
+/** In-app camera panel with a capture action. */
 @Composable
 fun HotspotCameraPanel(
     modifier: Modifier = Modifier,
@@ -150,7 +126,6 @@ fun HotspotCameraPanel(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -164,30 +139,21 @@ fun HotspotCameraPanel(
         providerFuture.addListener({
             runCatching {
                 val provider = providerFuture.get()
-
-                val preview = Preview.Builder()
-                    .build()
-                    .also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
-
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
                 val capture = ImageCapture.Builder()
-                    .setCaptureMode(
-                        ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    )
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .build()
 
                 provider.unbindAll()
-
                 provider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
                     capture
                 )
-
                 previewView.tag = capture
-
             }.onFailure {
                 onError(it.message ?: "Camera unavailable")
             }
