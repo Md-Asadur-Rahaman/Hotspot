@@ -20,84 +20,46 @@ android {
 
     signingConfigs {
         create("release") {
-            val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
-                ?: throw GradleException(
-                    "ANDROID_KEYSTORE_PATH is missing."
-                )
+            // Release signing is optional for Debug builds.
+            val storePath = System.getenv("ANDROID_KEYSTORE_PATH")
+            val storePass = System.getenv("KEYSTORE_PASSWORD")
+            val aliasValue = System.getenv("KEY_ALIAS")
+            val keyPass = System.getenv("KEY_PASSWORD")
 
-            val keystoreFile = file(keystorePath)
-
-            require(keystoreFile.isFile) {
-                "Release Keystore not found: $keystoreFile"
-            }
-
-            val storePasswordValue =
-                System.getenv("KEYSTORE_PASSWORD")
-                    ?: throw GradleException(
-                        "KEYSTORE_PASSWORD is missing."
-                    )
-
-            val keyAliasValue =
-                System.getenv("KEY_ALIAS")
-                    ?: throw GradleException(
-                        "KEY_ALIAS is missing."
-                    )
-
-            val keyPasswordValue =
-                System.getenv("KEY_PASSWORD")
-                    ?: throw GradleException(
-                        "KEY_PASSWORD is missing."
-                    )
-
-            val detectedStoreType =
-                System.getenv("ANDROID_KEYSTORE_TYPE")
-                    ?: throw GradleException(
-                        "ANDROID_KEYSTORE_TYPE is missing."
-                    )
-
-            require(storePasswordValue.isNotBlank()) {
-                "KEYSTORE_PASSWORD is empty."
-            }
-
-            require(keyAliasValue.isNotBlank()) {
-                "KEY_ALIAS is empty."
-            }
-
-            require(keyPasswordValue.isNotBlank()) {
-                "KEY_PASSWORD is empty."
-            }
-
-            require(
-                detectedStoreType == "JKS" ||
-                    detectedStoreType == "PKCS12"
+            if (
+                !storePath.isNullOrBlank() &&
+                !storePass.isNullOrBlank() &&
+                !aliasValue.isNullOrBlank() &&
+                !keyPass.isNullOrBlank()
             ) {
-                "Unsupported Keystore type: $detectedStoreType"
-            }
+                val keystoreFile = file(storePath)
 
-            storeFile = keystoreFile
-            storeType = detectedStoreType
-            storePassword = storePasswordValue
-            keyAlias = keyAliasValue
-            keyPassword = keyPasswordValue
+                if (keystoreFile.isFile) {
+                    storeFile = keystoreFile
+                    storePassword = storePass
+                    keyAlias = aliasValue
+                    keyPassword = keyPass
+                    storeType =
+                        System.getenv("ANDROID_KEYSTORE_TYPE") ?: "JKS"
+                }
+            }
         }
     }
 
     buildTypes {
         getByName("release") {
             isMinifyEnabled = true
-
             signingConfig = signingConfigs.getByName("release")
 
             proguardFiles(
-                getDefaultProguardFile(
-                    "proguard-android-optimize.txt"
-                ),
+                getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
 
         getByName("debug") {
             applicationIdSuffix = ".debug"
+            isDebuggable = true
         }
     }
 
@@ -124,9 +86,7 @@ kapt {
 }
 
 dependencies {
-    implementation(
-        platform("androidx.compose:compose-bom:2024.12.01")
-    )
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
 
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.core:core-ktx:1.15.0")
@@ -141,10 +101,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
 
     implementation("androidx.datastore:datastore-preferences:1.1.1")
-
-    implementation(
-        "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
-    )
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
@@ -154,9 +111,7 @@ dependencies {
 
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")
-    implementation(
-        "androidx.security:security-crypto:1.1.0-alpha06"
-    )
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     implementation("androidx.camera:camera-camera2:1.4.1")
     implementation("androidx.camera:camera-lifecycle:1.4.1")
@@ -164,7 +119,6 @@ dependencies {
 
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
     implementation("com.google.zxing:core:3.5.3")
-
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
