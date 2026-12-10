@@ -1,0 +1,304 @@
+
+name: Build Hotspot Signed APK
+
+on:
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hotspot-signed-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Signed Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # 1. Checkout repository
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # 2. Setup Java 17
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      # 3. Verify Android SDK
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          echo "Checking Android SDK..."
+
+          test -d "$SDK" || {
+            echo "ERROR: Android SDK not found."
+            exit 1
+          }
+
+          test -d "$SDK/platforms/android-36" || {
+            echo "ERROR: Android SDK Platform 36 is missing."
+            exit 1
+          }
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          echo "Android SDK verified."
+
+      # 4. Verify Android project files
+      - name: Verify Android Project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f gradlew || {
+            echo "ERROR: gradlew is missing."
+            exit 1
+          }
+
+          test -f settings.gradle.kts -o -f settings.gradle || {
+            echo "ERROR: Gradle settings file is missing."
+            exit 1
+          }
+
+          test -f app/build.gradle.kts -o -f app/build.gradle || {
+            echo "ERROR: App Gradle file is missing."
+            exit 1
+          }
+
+          chmod +x gradlew
+
+          echo "Android project verified."
+
+      # 5. Check required signing secrets
+      - name: Check Keystore Secrets
+        shell: bash
+        env:
+          STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          test -n "$STORE_B64" || {
+            echo "ERROR: KEYSTORE_BASE64 is missing."
+            exit 1
+          }
+
+          test -n "$STORE_PASS" || {
+            echo "ERROR: KEYSTORE_PASSWORD is missing."
+            exit 1
+          }
+
+          test -n "$KEY_ALIAS" || {
+            echo "ERROR: KEY_ALIAS is missing."
+            exit 1
+          }
+
+          test -n "$KEY_PASS" || {
+            echo "ERROR: KEY_PASSWORD is missing."
+            exit 1
+          }
+
+          echo "All signing secrets are available."
+
+      # 6. Restore Keystore and detect its actual type
+      - name: Restore Release Keystore
+        shell: bash
+        env:
+          STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE="$GITHUB_WORKSPACE/app/release-key.jks"
+
+          mkdir -p "$GITHUB_WORKSPACE/app"
+
+          echo "Restoring Keystore..."
+
+          printf '%s' "$STORE_B64" |
+            base64 --decode > "$KEYSTORE"
+
+          test -s "$KEYSTORE" || {
+            echo "ERROR: Keystore is empty or missing."
+            exit 1
+          }
+
+          echo "Checking Keystore..."
+
+          KEYSTORE_INFO="$(
+            keytool -list -v \
+              -keystore "$KEYSTORE" \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS"
+          )"
+
+          STORE_TYPE="$(
+            printf '%s\n' "$KEYSTORE_INFO" |
+              awk -F': ' '/^Keystore type:/ {
+                print $2
+                exit
+              }'
+          )"
+
+          if [[ "$STORE_TYPE" != "JKS" &&
+                "$STORE_TYPE" != "PKCS12" ]]; then
+            echo "ERROR: Unsupported Keystore type."
+            exit 1
+          fi
+
+          echo "Detected Keystore type: $STORE_TYPE"
+
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_TYPE=$STORE_TYPE" >> "$GITHUB_ENV"
+
+          echo "Keystore restored successfully."
+
+      # 7. Verify private key password before building
+      - name: Verify Private Key Password
+        shell: bash
+        env:
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE="$ANDROID_KEYSTORE_PATH"
+          CSR="$RUNNER_TEMP/hotspot-validation.csr"
+
+          test -s "$KEYSTORE" || {
+            echo "ERROR: Keystore file not found."
+            exit 1
+          }
+
+          echo "Verifying private key access..."
+
+          if ! keytool -certreq \
+              -keystore "$KEYSTORE" \
+              -storetype "$ANDROID_KEYSTORE_TYPE" \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -file "$CSR"; then
+
+            echo "ERROR: Private key password verification failed."
+            echo "Check KEYSTORE_PASSWORD, KEY_PASSWORD and KEY_ALIAS."
+            exit 1
+          fi
+
+          test -s "$CSR" || {
+            echo "ERROR: Private key verification did not produce a CSR."
+            exit 1
+          }
+
+          echo "SUCCESS: Private key password verified."
+
+      # 8. Build signed Release APK
+      - name: Build Hotspot Release APK
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          echo "Checking signing configuration..."
+
+          test -s "$ANDROID_KEYSTORE_PATH"
+
+          echo "Keystore path verified."
+          echo "Keystore type: $ANDROID_KEYSTORE_TYPE"
+
+          ./gradlew clean assembleRelease \
+            --no-daemon \
+            --stacktrace
+
+          echo "Release APK build completed."
+
+      # 9. Verify APK signature
+      - name: Verify APK Signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="app/build/outputs/apk/release"
+
+          test -d "$APK_DIR" || {
+            echo "ERROR: APK output directory not found."
+            exit 1
+          }
+
+          mapfile -t APKS < <(
+            find "$APK_DIR" \
+              -maxdepth 1 \
+              -type f \
+              -name "*.apk" | sort
+          )
+
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "ERROR: No Release APK generated."
+            exit 1
+          fi
+
+          APKSIGNER="$(
+            find "$ANDROID_HOME/build-tools" \
+              -type f \
+              -name apksigner | sort -V | tail -n 1
+          )"
+
+          test -n "$APKSIGNER" || {
+            echo "ERROR: apksigner not found."
+            exit 1
+          }
+
+          for APK in "${APKS[@]}"; do
+            echo "Verifying APK signature..."
+
+            "$APKSIGNER" verify \
+              --verbose \
+              --print-certs \
+              "$APK"
+
+            echo "APK signature verified."
+          done
+
+          echo "All APK signatures are valid."
+
+      # 10. Upload signed APK
+      - name: Upload Hotspot Signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hotspot-Signed-Release-APK
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # 11. Build summary
+      - name: Build Summary
+        if: success()
+        shell: bash
+        run: |
+          echo "======================================"
+          echo "HOTSPOT SIGNED APK BUILD SUCCESSFUL"
+          echo "======================================"
+          echo "Artifact: Hotspot-Signed-Release-APK"
