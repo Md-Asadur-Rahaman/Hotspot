@@ -10,84 +10,177 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: hotspot-release-build
+  cancel-in-progress: false
+
 jobs:
   build:
-    name: Build Android Release APK
+    name: Build Android Signed Release APK
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Checkout Repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. Setup Java
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Check Project Files
+      # 3. Verify Android SDK
+      - name: Verify Android SDK
+        shell: bash
         run: |
-          test -f gradlew || {
+          set -euo pipefail
+
+          echo "Checking Android SDK..."
+
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "ERROR: ANDROID_HOME is missing"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$ANDROID_HOME"
+
+          if ! command -v sdkmanager >/dev/null 2>&1; then
+            echo "ERROR: sdkmanager not found"
+            exit 1
+          fi
+
+          sdkmanager --version
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          echo "Android SDK is ready."
+
+      # 4. Verify Project
+      - name: Verify Project Files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f gradlew ]; then
             echo "ERROR: gradlew not found in repository root"
             exit 1
-          }
+          fi
 
-          test -f app/build.gradle.kts -o -f app/build.gradle || {
+          if [ ! -f settings.gradle.kts ] &&
+             [ ! -f settings.gradle ]; then
+            echo "ERROR: Gradle settings file not found"
+            exit 1
+          fi
+
+          if [ ! -f app/build.gradle.kts ] &&
+             [ ! -f app/build.gradle ]; then
             echo "ERROR: App Gradle file not found"
             exit 1
-          }
+          fi
 
           chmod +x gradlew
 
+          echo "Project files verified."
+
+      # 5. Check Signing Secrets
       - name: Check Keystore Secrets
+        shell: bash
         env:
           STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+
           test -n "$STORE_B64" || {
-            echo "Missing KEYSTORE_BASE64"
-            exit 1
-          }
-          test -n "$STORE_PASS" || {
-            echo "Missing KEYSTORE_PASSWORD"
-            exit 1
-          }
-          test -n "$ALIAS" || {
-            echo "Missing KEY_ALIAS"
-            exit 1
-          }
-          test -n "$KEY_PASS" || {
-            echo "Missing KEY_PASSWORD"
+            echo "ERROR: Missing KEYSTORE_BASE64"
             exit 1
           }
 
+          test -n "$STORE_PASS" || {
+            echo "ERROR: Missing KEYSTORE_PASSWORD"
+            exit 1
+          }
+
+          test -n "$KEY_ALIAS" || {
+            echo "ERROR: Missing KEY_ALIAS"
+            exit 1
+          }
+
+          test -n "$KEY_PASS" || {
+            echo "ERROR: Missing KEY_PASSWORD"
+            exit 1
+          }
+
+          echo "All signing secrets are available."
+
+      # 6. Restore Keystore
       - name: Prepare Release Keystore
+        shell: bash
         env:
           STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          printf '%s' "$STORE_B64" | base64 --decode > "$RUNNER_TEMP/hotspot-release.jks"
+          set -euo pipefail
+
+          KEYSTORE_PATH="$RUNNER_TEMP/hotspot-release.jks"
+
+          printf '%s' "$STORE_B64" |
+            base64 --decode > "$KEYSTORE_PATH"
+
+          test -s "$KEYSTORE_PATH"
 
           keytool -list \
-            -keystore "$RUNNER_TEMP/hotspot-release.jks" \
+            -keystore "$KEYSTORE_PATH" \
             -storepass "$STORE_PASS" \
-            -alias "$ALIAS"
+            -alias "$KEY_ALIAS" \
+            >/dev/null
 
+          echo "Keystore restored and verified."
+
+      # 7. Build Signed APK
       - name: Build Signed Release APK
         env:
           ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/hotspot-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
         run: |
+          set -euo pipefail
+
           ./gradlew clean assembleRelease --no-daemon
 
+          echo "Release APK build completed."
+
+      # 8. Verify APK
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK=$(find app/build/outputs/apk/release \
+            -maxdepth 1 -name "*.apk" -type f | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "ERROR: Release APK not found"
+            exit 1
+          fi
+
+          echo "APK generated: $APK"
+
+          if command -v apksigner >/dev/null 2>&1; then
+            apksigner verify --verbose "$APK"
+          else
+            echo "WARNING: apksigner unavailable; signature verification skipped."
+          fi
+
+      # 9. Upload APK
       - name: Upload Signed APK
         uses: actions/upload-artifact@v4
         with:
@@ -95,3 +188,11 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      # 10. Build Summary
+      - name: Build Success
+        if: success()
+        run: |
+          echo "================================"
+          echo "HOTSPOT SIGNED APK BUILD SUCCESS"
+          echo "================================"
