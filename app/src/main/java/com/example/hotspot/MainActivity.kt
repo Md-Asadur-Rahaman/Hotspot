@@ -13,6 +13,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -78,7 +80,8 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -138,7 +141,12 @@ class MainActivity : FragmentActivity() {
         val appContext = applicationContext
         val settingsStore = HotspotSettingsStore(appContext)
         val database = Room.databaseBuilder(appContext, HotspotDatabase::class.java, "hotspot.db")
-            .addMigrations(HotspotDatabaseMigrations.MIGRATION_2_3, HotspotDatabaseMigrations.MIGRATION_3_4, HotspotDatabaseMigrations.MIGRATION_4_5)
+            .addMigrations(
+                HotspotDatabaseMigrations.MIGRATION_2_3,
+                HotspotDatabaseMigrations.MIGRATION_3_4,
+                HotspotDatabaseMigrations.MIGRATION_4_5,
+                HotspotDatabaseMigrations.MIGRATION_5_6
+            )
             .build()
         val discovery = NsdDiscovery(appContext, Executors.newSingleThreadExecutor())
         val fileReceiver = IncomingFileReceiver(appContext)
@@ -147,15 +155,27 @@ class MainActivity : FragmentActivity() {
         val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
             ?: UUID.randomUUID().toString()
         val expiryWork = PeriodicWorkRequestBuilder<MessageExpiryWorker>(15, TimeUnit.MINUTES).build()
-        WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
-            "hotspot-message-expiry", ExistingPeriodicWorkPolicy.KEEP, expiryWork
-        )
+        // WorkManager initialization and scheduling are intentionally kept off the UI thread.
+        lifecycleScope.launch(Dispatchers.IO) {
+            WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
+                "hotspot-message-expiry", ExistingPeriodicWorkPolicy.KEEP, expiryWork
+            )
+        }
 
         setContent {
             val scope = rememberCoroutineScope()
-            val settings by settingsStore.settings.collectAsState(initial = HotspotSettings())
-            val savedPeers by database.dao().peers().collectAsState(initial = emptyList())
-            val messages by database.dao().messages("local-peer").collectAsState(initial = emptyList())
+            val settings by settingsStore.settings.collectAsStateWithLifecycle(initialValue = HotspotSettings())
+            val savedPeers by database.dao().peers().collectAsStateWithLifecycle(initialValue = emptyList())
+            var tab by remember { mutableStateOf(0) }
+            // Only observe the messages table while the Chat tab is open.
+            // This keeps cold-start work low on devices with long chat histories.
+            val messages by produceState<List<MessageEntity>>(initialValue = emptyList(), key1 = tab) {
+                if (tab == 1) {
+                    database.dao().messages("local-peer").collect { value = it }
+                } else {
+                    value = emptyList()
+                }
+            }
             var username by remember(settings.username) { mutableStateOf(settings.username) }
             var hostAddress by remember { mutableStateOf("") }
             var hostPort by remember { mutableStateOf(8988) }
@@ -167,7 +187,6 @@ class MainActivity : FragmentActivity() {
             var client by remember { mutableStateOf<LocalTcpTransport.Client?>(null) }
             var discovered by remember { mutableStateOf(emptyList<String>()) }
             var discoveredPeer by remember { mutableStateOf<Pair<String, Int>?>(null) }
-            var tab by remember { mutableStateOf(0) }
             var unlocked by remember { mutableStateOf(!settings.lockEnabled) }
             var qr by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
             var selectedIds by remember { mutableStateOf(setOf<String>()) }
@@ -193,23 +212,35 @@ class MainActivity : FragmentActivity() {
             val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
                 if (uri != null) scope.launch {
                     runCatching {
-                        val mime = contentResolver.getType(uri).orEmpty()
-                        require(mime.startsWith("image/")) { "Choose an image file" }
-                        val target = File(filesDir, "profile-avatar-${deviceId.take(12)}.img")
-                        val temporary = File(filesDir, "profile-avatar-${deviceId.take(12)}.tmp")
-                        contentResolver.openInputStream(uri)?.use { input -> temporary.outputStream().use { output ->
-                            val buffer = ByteArray(16 * 1024); var total = 0L
-                            while (true) { val count = input.read(buffer); if (count < 0) break; total += count; require(total <= 5L * 1024 * 1024) { "Avatar image must be 5 MB or smaller" }; output.write(buffer, 0, count) }
-                        } } ?: error("Cannot read selected image")
-                        val validatedAvatar = decodeAvatarBitmap(temporary.absolutePath)
-                            ?: error("Invalid image file")
-                        validatedAvatar.recycle()
-                        target.delete()
-                        check(temporary.renameTo(target)) { "Cannot save profile image" }
-                        settingsStore.update { it.copy(avatarImagePath = target.absolutePath) }
-                        runCatching { sendEvent(createProfileEvent(deviceId, username, settings.avatar, target.absolutePath), client, server, database) }
+                        val targetPath = withContext(Dispatchers.IO) {
+                            val mime = contentResolver.getType(uri).orEmpty()
+                            require(mime.startsWith("image/")) { "Choose an image file" }
+                            val target = File(filesDir, "profile-avatar-${deviceId.take(12)}.img")
+                            val temporary = File(filesDir, "profile-avatar-${deviceId.take(12)}.tmp")
+                            contentResolver.openInputStream(uri)?.use { input -> temporary.outputStream().use { output ->
+                                val buffer = ByteArray(16 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    total += count
+                                    require(total <= 5L * 1024 * 1024) { "Avatar image must be 5 MB or smaller" }
+                                    output.write(buffer, 0, count)
+                                }
+                            } } ?: error("Cannot read selected image")
+                            val validatedAvatar = decodeAvatarBitmap(temporary.absolutePath)
+                                ?: error("Invalid image file")
+                            validatedAvatar.recycle()
+                            target.delete()
+                            check(temporary.renameTo(target)) { "Cannot save profile image" }
+                            target.absolutePath
+                        }
+                        settingsStore.update { it.copy(avatarImagePath = targetPath) }
+                        runCatching { sendEvent(createProfileEvent(deviceId, username, settings.avatar, targetPath), client, server, database) }
                     }.onFailure {
-                        File(filesDir, "profile-avatar-${deviceId.take(12)}.tmp").delete()
+                        withContext(Dispatchers.IO) {
+                            File(filesDir, "profile-avatar-${deviceId.take(12)}.tmp").delete()
+                        }
                         status = "Avatar error: ${it.message}"
                     }
                 }
@@ -217,8 +248,10 @@ class MainActivity : FragmentActivity() {
             val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                 if (uri != null) scope.launch {
                     runCatching {
-                        val name = queryDisplayName(uri) ?: "attachment.bin"
-                        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+                        val (name, mime) = withContext(Dispatchers.IO) {
+                            (queryDisplayName(uri) ?: "attachment.bin") to
+                                (contentResolver.getType(uri) ?: "application/octet-stream")
+                        }
                         sendFile(uri, name, mime, client, server)
                         database.dao().saveMessage(MessageEntity(UUID.randomUUID().toString(), "local-peer", "me", "Sent file: $name", kind = "file"))
                     }.onFailure { status = "File send error: ${it.message}" }
@@ -256,31 +289,43 @@ class MainActivity : FragmentActivity() {
                 delay(350)
                 if (client != null || server != null) runCatching { sendEvent(ChatEvent.Typing(draft.isNotBlank()), client, server, database) }
             }
-            LaunchedEffect(settings.autoReconnect, savedPeers, client, server, discoveredPeer) {
+            val latestDiscoveredPeer by rememberUpdatedState(discoveredPeer)
+            LaunchedEffect(settings.autoReconnect, savedPeers, client, server) {
                 if (!settings.autoReconnect || client != null || server != null) return@LaunchedEffect
                 val candidates = savedPeers.filter { it.host.isNotBlank() && it.host != "0.0.0.0" }
                 if (candidates.isEmpty()) return@LaunchedEffect
-                // Discover saved devices as well as retrying their last known IP (DHCP may change it).
-                discovery.discover({ serviceName, host, port ->
-                    val match = candidates.firstOrNull { peer ->
-                        serviceName.contains(peer.deviceId.take(12), ignoreCase = true) ||
-                            serviceName.contains(peer.username.replace(Regex("[^A-Za-z0-9_-]"), "_"), ignoreCase = true)
+
+                try {
+                    // Keep one discovery session alive. A newly discovered endpoint must not
+                    // restart this effect and repeatedly tear down/recreate NSD discovery.
+                    discovery.discover({ serviceName, host, port ->
+                        val match = candidates.firstOrNull { peer ->
+                            serviceName.contains(peer.deviceId.take(12), ignoreCase = true) ||
+                                serviceName.contains(peer.username.replace(Regex("[^A-Za-z0-9_-]"), "_"), ignoreCase = true)
+                        }
+                        if (match != null) discoveredPeer = host to port
+                    })
+
+                    var backoffMs = 2_000L
+                    while (client == null && server == null) {
+                        val peer = candidates.first()
+                        val endpoint = latestDiscoveredPeer ?: (peer.host to peer.portOrDefault())
+                        hostAddress = endpoint.first
+                        hostPort = endpoint.second
+                        val connected = runCatching {
+                            connectToPeer(
+                                endpoint.first, endpoint.second, peer.username, deviceId,
+                                username, settings.avatar, settings.avatarImagePath,
+                                database, fileReceiver, { client }, { client = it }, { client = null },
+                                { status = it }, settings.notifications, scope
+                            )
+                        }.isSuccess
+                        if (connected) break
+                        delay(backoffMs)
+                        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                     }
-                    if (match != null) discoveredPeer = host to port
-                })
-                var backoffMs = 2_000L
-                while (client == null && server == null) {
-                    val peer = candidates.first()
-                    val endpoint = discoveredPeer ?: (peer.host to peer.portOrDefault())
-                    hostAddress = endpoint.first; hostPort = endpoint.second
-                    val connected = runCatching {
-                        connectToPeer(endpoint.first, endpoint.second, peer.username, deviceId, username, settings.avatar, settings.avatarImagePath,
-                            database, fileReceiver, { client }, { client = it }, { client = null },
-                            { status = it }, settings.notifications, scope)
-                    }.isSuccess
-                    if (connected) { discovery.stopDiscovery(); break }
-                    delay(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                } finally {
+                    discovery.stopDiscovery()
                 }
             }
             DisposableEffect(Unit) {
@@ -296,7 +341,17 @@ class MainActivity : FragmentActivity() {
                         Text("Hotspot locked", style = MaterialTheme.typography.titleLarge)
                         if (BiometricLock.canAuthenticate(this@MainActivity)) Button(onClick = { BiometricLock.prompt(this@MainActivity) { unlocked = it } }) { Text("Use fingerprint / device lock") }
                         OutlinedTextField(pinInput, { pinInput = it.filter(Char::isDigit).take(12) }, label = { Text("PIN") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
-                        Button(onClick = { unlocked = pinVault.verify(pinInput.toCharArray()); pinInput = ""; if (!unlocked) pinError = "ভুল PIN" }) { Text("Unlock with PIN") }
+                        Button(onClick = {
+                            val enteredPin = pinInput
+                            pinInput = ""
+                            scope.launch {
+                                val valid = withContext(Dispatchers.Default) {
+                                    pinVault.verify(enteredPin.toCharArray())
+                                }
+                                unlocked = valid
+                                if (!valid) pinError = "ভুল PIN"
+                            }
+                        }) { Text("Unlock with PIN") }
                         if (pinError.isNotBlank()) Text(pinError, color = MaterialTheme.colorScheme.error)
                     }
                 } else Scaffold(
@@ -388,8 +443,7 @@ class MainActivity : FragmentActivity() {
                                             Text("Saved contacts", style = MaterialTheme.typography.titleSmall)
                                             savedPeers.forEach { peer ->
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    val peerAvatar = remember(peer.avatarImagePath) { peer.avatarImagePath?.let { path -> decodeAvatarBitmap(path) } }
-                                                    DisposableEffect(peerAvatar) { onDispose { peerAvatar?.recycle() } }
+                                                    val peerAvatar = rememberAvatarBitmap(peer.avatarImagePath)
                                                     if (peerAvatar != null) {
                                                         Image(peerAvatar.asImageBitmap(), contentDescription = "${peer.username} avatar", contentScale = ContentScale.Crop,
                                                             modifier = Modifier.size(36.dp).clip(CircleShape))
@@ -416,7 +470,16 @@ class MainActivity : FragmentActivity() {
                                             TextButton(onClick = { scannerOpen = false }) { Text("Close scanner") }
                                         }
                                         OutlinedButton(onClick = {
-                                            qr = runCatching { QrPairing.createPairingQr(QrPairing.localIpv4() ?: "0.0.0.0", 8988, deviceId.take(12), username) }.getOrNull()
+                                            scope.launch {
+                                                qr = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        QrPairing.createPairingQr(
+                                                            QrPairing.localIpv4() ?: "0.0.0.0",
+                                                            8988, deviceId.take(12), username
+                                                        )
+                                                    }.getOrNull()
+                                                }
+                                            }
                                         }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.QrCode, null); Spacer(Modifier.size(8.dp)); Text("Generate host QR") }
                                         qr?.let { androidx.compose.foundation.Image(it.asImageBitmap(), "Pairing QR", Modifier.align(Alignment.CenterHorizontally).size(180.dp)) }
                                     }
@@ -503,8 +566,7 @@ class MainActivity : FragmentActivity() {
                                     runCatching { sendEvent(createProfileEvent(deviceId, clean, settings.avatar, settings.avatarImagePath), client, server, database) }
                                 } }) { Text("Save profile and sync") }
                                 Text("Avatar", style = MaterialTheme.typography.titleSmall)
-                                val avatarBitmap = remember(settings.avatarImagePath) { settings.avatarImagePath?.let { path -> decodeAvatarBitmap(path) } }
-                                DisposableEffect(avatarBitmap) { onDispose { avatarBitmap?.recycle() } }
+                                val avatarBitmap = rememberAvatarBitmap(settings.avatarImagePath)
                                 if (avatarBitmap != null) {
                                     Image(avatarBitmap.asImageBitmap(), contentDescription = "Profile avatar", contentScale = ContentScale.Crop,
                                         modifier = Modifier.size(76.dp).clip(CircleShape))
@@ -575,13 +637,27 @@ class MainActivity : FragmentActivity() {
                         }
                     },
                     confirmButton = { TextButton(onClick = {
-                        if (pinSetup) {
-                            runCatching { pinVault.setPin(pinInput.toCharArray()); pinDialog = false; pinInput = ""; pinError = "" }
-                                .onFailure { pinError = it.message ?: "Invalid PIN" }
-                        } else {
-                            val ok = pinVault.verify(pinInput.toCharArray()); pinDialog = false; pinInput = ""; unlocked = ok
-                            if (!ok) pinError = "Incorrect PIN"
-                            Unit
+                        val enteredPin = pinInput
+                        pinInput = ""
+                        scope.launch {
+                            if (pinSetup) {
+                                val result = withContext(Dispatchers.Default) {
+                                    runCatching { pinVault.setPin(enteredPin.toCharArray()) }
+                                }
+                                result.onSuccess {
+                                    pinDialog = false
+                                    pinError = ""
+                                }.onFailure {
+                                    pinError = it.message ?: "Invalid PIN"
+                                }
+                            } else {
+                                val valid = withContext(Dispatchers.Default) {
+                                    pinVault.verify(enteredPin.toCharArray())
+                                }
+                                pinDialog = false
+                                unlocked = valid
+                                if (!valid) pinError = "Incorrect PIN"
+                            }
                         }
                     }) { Text(if (pinSetup) "Save" else "Unlock") } },
                     dismissButton = { TextButton(onClick = { pinDialog = false }) { Text("Cancel") } }
@@ -701,26 +777,36 @@ class MainActivity : FragmentActivity() {
                     ?: 8988
                 if (endpointHost.isNotBlank()) db.dao().removeDuplicateEndpoint(endpointHost, event.deviceId)
                 val remoteAvatarPath = event.avatarImageBase64?.let { encoded ->
-                    runCatching {
-                        require(encoded.length <= 80_000) { "Profile image is too large" }
-                        val bytes = android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP)
-                        require(bytes.size <= 60 * 1024) { "Profile image is too large" }
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        require(bounds.outWidth in 1..8192 && bounds.outHeight in 1..8192) { "Invalid profile image dimensions" }
-                        val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 512)
-                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-                            ?: error("Invalid profile image")
-                        val safeId = event.deviceId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(48)
-                        val target = File(filesDir, "peer-avatar-$safeId.jpg")
-                        target.outputStream().use { out ->
-                            val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, 256, 256, true)
-                            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 78, out)
-                            if (scaled !== bitmap) scaled.recycle()
-                        }
-                        bitmap.recycle()
-                        target.absolutePath
-                    }.getOrNull() ?: previous?.avatarImagePath
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            require(encoded.length <= 80_000) { "Profile image is too large" }
+                            val bytes = android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP)
+                            require(bytes.size <= 60 * 1024) { "Profile image is too large" }
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            require(bounds.outWidth in 1..8192 && bounds.outHeight in 1..8192) { "Invalid profile image dimensions" }
+                            val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 512)
+                            val bitmap = BitmapFactory.decodeByteArray(
+                                bytes, 0, bytes.size,
+                                BitmapFactory.Options().apply { inSampleSize = sample }
+                            ) ?: error("Invalid profile image")
+                            try {
+                                val safeId = event.deviceId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(48)
+                                val target = File(filesDir, "peer-avatar-$safeId.jpg")
+                                target.outputStream().use { out ->
+                                    val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, 256, 256, true)
+                                    try {
+                                        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 78, out)
+                                    } finally {
+                                        if (scaled !== bitmap) scaled.recycle()
+                                    }
+                                }
+                                target.absolutePath
+                            } finally {
+                                bitmap.recycle()
+                            }
+                        }.getOrNull() ?: previous?.avatarImagePath
+                    }
                 }
                 db.dao().savePeer(PeerEntity(event.deviceId, event.username, endpointHost,
                     previous?.publicKey.orEmpty(), System.currentTimeMillis(), endpointPort, remoteAvatarPath))
@@ -782,19 +868,46 @@ class MainActivity : FragmentActivity() {
         return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
-    private fun createProfileEvent(deviceId: String, username: String, avatar: String, imagePath: String?): ChatEvent.Profile {
-        val encoded = imagePath?.let { path -> runCatching {
-            val source = decodeAvatarBitmap(path) ?: return@runCatching null
-            val scaled = android.graphics.Bitmap.createScaledBitmap(source, 256, 256, true)
-            val bytes = java.io.ByteArrayOutputStream().use { output ->
-                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 72, output)
-                output.toByteArray()
+    private suspend fun createProfileEvent(
+        deviceId: String,
+        username: String,
+        avatar: String,
+        imagePath: String?
+    ): ChatEvent.Profile = withContext(Dispatchers.IO) {
+        val encoded = imagePath?.let { path ->
+            runCatching {
+                val source = decodeAvatarBitmap(path) ?: return@runCatching null
+                try {
+                    val scaled = android.graphics.Bitmap.createScaledBitmap(source, 256, 256, true)
+                    val bytes = try {
+                        java.io.ByteArrayOutputStream().use { output ->
+                            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 72, output)
+                            output.toByteArray()
+                        }
+                    } finally {
+                        if (scaled !== source) scaled.recycle()
+                    }
+                    if (bytes.size > 60 * 1024) null
+                    else android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                } finally {
+                    source.recycle()
+                }
+            }.getOrNull()
+        }
+        ChatEvent.Profile(deviceId, username, avatar, encoded)
+    }
+
+    @Composable
+    private fun rememberAvatarBitmap(path: String?): android.graphics.Bitmap? {
+        val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = path) {
+            value = if (path.isNullOrBlank()) null else {
+                withContext(Dispatchers.IO) { decodeAvatarBitmap(path) }
             }
-            if (scaled !== source) scaled.recycle()
-            source.recycle()
-            if (bytes.size > 60 * 1024) null else android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-        }.getOrNull() }
-        return ChatEvent.Profile(deviceId, username, avatar, encoded)
+        }
+        DisposableEffect(bitmap) {
+            onDispose { bitmap?.recycle() }
+        }
+        return bitmap
     }
 
     private fun openAttachment(file: File) {
