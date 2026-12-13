@@ -134,6 +134,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -146,6 +148,72 @@ private data class NearbyHotspotDevice(
 ) {
     val stableKey: String get() = "$host:$port"
 }
+
+/** Local interface IPv4 address displayed on the Connect screen. */
+private data class DeviceIpv4Address(
+    val address: String,
+    val interfaceName: String,
+    val priority: Int
+)
+
+/**
+ * Enumerates active, usable private IPv4 addresses without depending on QR helper
+ * implementation details. Runs from Dispatchers.IO at call sites.
+ */
+private fun localIpv4Addresses(): List<DeviceIpv4Address> = runCatching {
+    val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+    interfaces.asSequence()
+        .filter { networkInterface ->
+            runCatching {
+                networkInterface.isUp &&
+                    !networkInterface.isLoopback &&
+                    !networkInterface.isVirtual
+            }.getOrDefault(false) &&
+                !networkInterface.name.lowercase().let { name ->
+                    name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                        name.startsWith("pdp") || name.startsWith("wwan") ||
+                        name.startsWith("tun") || name.startsWith("tap") ||
+                        name == "lo"
+                }
+        }
+        .flatMap { networkInterface ->
+            val name = networkInterface.name
+            val priority = when {
+                name.startsWith("wlan", ignoreCase = true) ||
+                    name.startsWith("wifi", ignoreCase = true) -> 0
+                name.startsWith("ap", ignoreCase = true) ||
+                    name.startsWith("softap", ignoreCase = true) ||
+                    name.startsWith("swlan", ignoreCase = true) -> 1
+                name.startsWith("p2p", ignoreCase = true) -> 2
+                name.startsWith("br", ignoreCase = true) ||
+                    name.startsWith("eth", ignoreCase = true) -> 3
+                else -> 5
+            }
+            networkInterface.inetAddresses.toList().asSequence()
+                .filterIsInstance<Inet4Address>()
+                .filter { address ->
+                    !address.isAnyLocalAddress &&
+                        !address.isLoopbackAddress &&
+                        !address.isLinkLocalAddress &&
+                        address.isSiteLocalAddress
+                }
+                .map { address ->
+                    DeviceIpv4Address(
+                        address = address.hostAddress.orEmpty(),
+                        interfaceName = name,
+                        priority = priority
+                    )
+                }
+        }
+        .filter { it.address.isNotBlank() }
+        .distinctBy { it.address }
+        .sortedWith(
+            compareBy<DeviceIpv4Address> { it.priority }
+                .thenBy { it.interfaceName }
+                .thenBy { it.address }
+        )
+        .toList()
+}.getOrDefault(emptyList())
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 class MainActivity : FragmentActivity() {
@@ -200,7 +268,7 @@ class MainActivity : FragmentActivity() {
             var client by remember { mutableStateOf<LocalTcpTransport.Client?>(null) }
             var discovered by remember { mutableStateOf(emptyList<NearbyHotspotDevice>()) }
             var discoveredPeer by remember { mutableStateOf<Pair<String, Int>?>(null) }
-            var localAddresses by remember { mutableStateOf(emptyList<QrPairing.Ipv4Address>()) }
+            var localAddresses by remember { mutableStateOf(emptyList<DeviceIpv4Address>()) }
             var qrHostAddress by remember { mutableStateOf("") }
             var qrError by remember { mutableStateOf("") }
             var unlocked by remember { mutableStateOf(!settings.lockEnabled) }
@@ -327,7 +395,7 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                     server = newServer
-                    localAddresses = withContext(Dispatchers.IO) { QrPairing.localIpv4Addresses() }
+                    localAddresses = withContext(Dispatchers.IO) { localIpv4Addresses() }
                     if (qrHostAddress !in localAddresses.map { it.address }) {
                         qrHostAddress = localAddresses.firstOrNull()?.address.orEmpty()
                     }
@@ -360,7 +428,7 @@ class MainActivity : FragmentActivity() {
             }
 
             suspend fun refreshLocalAddresses() {
-                localAddresses = withContext(Dispatchers.IO) { QrPairing.localIpv4Addresses() }
+                localAddresses = withContext(Dispatchers.IO) { localIpv4Addresses() }
                 if (qrHostAddress !in localAddresses.map { it.address }) {
                     qrHostAddress = localAddresses.firstOrNull()?.address.orEmpty()
                 }
