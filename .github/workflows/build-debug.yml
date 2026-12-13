@@ -2,12 +2,16 @@ name: Build Hotspot Debug APK
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
 
 concurrency:
-  group: hotspot-debug-apk-manual
+  group: hotspot-debug-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,29 +36,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -f ./gradlew || {
-            echo "ERROR: gradlew is missing."
-            exit 1
-          }
-          test -f gradle/wrapper/gradle-wrapper.properties || {
-            echo "ERROR: Gradle wrapper properties are missing."
-            exit 1
-          }
-          test -f settings.gradle.kts -o -f settings.gradle || {
-            echo "ERROR: Gradle settings file is missing."
-            exit 1
-          }
-          test -f app/build.gradle.kts -o -f app/build.gradle || {
-            echo "ERROR: App Gradle file is missing."
-            exit 1
-          }
+          test -f ./gradlew || { echo "ERROR: gradlew is missing."; exit 1; }
+          test -f gradle/wrapper/gradle-wrapper.properties || { echo "ERROR: Gradle wrapper properties are missing."; exit 1; }
+          test -f settings.gradle.kts -o -f settings.gradle || { echo "ERROR: Gradle settings file is missing."; exit 1; }
+          test -f app/build.gradle.kts -o -f app/build.gradle || { echo "ERROR: App Gradle file is missing."; exit 1; }
 
           chmod +x ./gradlew
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          test -d "$SDK" || {
-            echo "ERROR: Android SDK not found: $SDK"
-            exit 1
-          }
+          test -d "$SDK" || { echo "ERROR: Android SDK not found: $SDK"; exit 1; }
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "Android SDK: $SDK"
@@ -66,7 +55,6 @@ jobs:
 
           SDK="$ANDROID_HOME"
           SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager -print 2>/dev/null | sort -V | tail -n 1 || true)"
-
           if [[ -z "$SDKMANAGER" ]]; then
             echo "ERROR: sdkmanager not found under $SDK/cmdline-tools."
             exit 1
@@ -82,21 +70,12 @@ jobs:
           test -d "$SDK/build-tools/36.0.0"
           echo "Android SDK components are ready."
 
-      - name: Show tool versions
-        shell: bash
-        run: |
-          set -euo pipefail
-          java -version
-          ./gradlew --version --no-daemon
-
       - name: Run unit tests and build Debug APK
         id: build
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew clean testDebugUnitTest assembleDebug \
-            --no-daemon \
-            --stacktrace
+          ./gradlew clean testDebugUnitTest assembleDebug --no-daemon --stacktrace
 
       - name: Run Android lint
         id: lint
@@ -113,10 +92,7 @@ jobs:
           set -euo pipefail
 
           APK_DIR="app/build/outputs/apk/debug"
-          test -d "$APK_DIR" || {
-            echo "ERROR: Debug APK output directory not found."
-            exit 1
-          }
+          test -d "$APK_DIR" || { echo "ERROR: Debug APK output directory not found."; exit 1; }
 
           mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
           if [[ ${#APKS[@]} -eq 0 ]]; then
@@ -125,10 +101,7 @@ jobs:
           fi
 
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          test -x "$APKSIGNER" || {
-            echo "ERROR: apksigner not found at $APKSIGNER"
-            exit 1
-          }
+          test -x "$APKSIGNER" || { echo "ERROR: apksigner not found: $APKSIGNER"; exit 1; }
 
           for APK in "${APKS[@]}"; do
             echo "Checking $APK"
