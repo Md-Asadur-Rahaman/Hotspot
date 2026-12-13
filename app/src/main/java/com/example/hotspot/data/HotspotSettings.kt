@@ -10,19 +10,81 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.hotspotStore by preferencesDataStore(name = "hotspot_settings")
-data class HotspotSettings(val username: String = "Guest", val avatar: String = "🙂", val avatarImagePath: String? = null, val darkTheme: Boolean = false, val autoDeleteSeconds: Int = 0, val lockEnabled: Boolean = false, val autoReconnect: Boolean = true, val notifications: Boolean = true, val preferredRole: String = "client")
+
+data class HotspotSettings(
+    val username: String = "Guest",
+    val avatar: String = "🙂",
+    val avatarImagePath: String? = null,
+    val darkTheme: Boolean = false,
+    val autoDeleteSeconds: Int = 0,
+    val lockEnabled: Boolean = false,
+    val autoReconnect: Boolean = true,
+    val notifications: Boolean = true,
+    /** Last saved connection role: host, client, or manual. */
+    val preferredRole: String = "client",
+    /** Keep an unfinished chat draft when the app is closed or recreated. */
+    val chatDraft: String = ""
+)
 
 class HotspotSettingsStore(private val context: Context) {
     private object Keys {
-        val username = stringPreferencesKey("username"); val avatar = stringPreferencesKey("avatar"); val avatarImagePath = stringPreferencesKey("avatar_image_path"); val dark = booleanPreferencesKey("dark_theme")
-        val expiry = intPreferencesKey("auto_delete_seconds"); val lock = booleanPreferencesKey("lock_enabled"); val reconnect = booleanPreferencesKey("auto_reconnect")
-        val notifications = booleanPreferencesKey("notifications"); val role = stringPreferencesKey("preferred_role")
+        val username = stringPreferencesKey("username")
+        val avatar = stringPreferencesKey("avatar")
+        val avatarImagePath = stringPreferencesKey("avatar_image_path")
+        val dark = booleanPreferencesKey("dark_theme")
+        val expiry = intPreferencesKey("auto_delete_seconds")
+        val lock = booleanPreferencesKey("lock_enabled")
+        val reconnect = booleanPreferencesKey("auto_reconnect")
+        val notifications = booleanPreferencesKey("notifications")
+        val role = stringPreferencesKey("preferred_role")
+        val chatDraft = stringPreferencesKey("chat_draft")
     }
-    val settings: Flow<HotspotSettings> = context.hotspotStore.data.map { p -> HotspotSettings(p[Keys.username] ?: "Guest", p[Keys.avatar] ?: "🙂", p[Keys.avatarImagePath], p[Keys.dark] ?: false, p[Keys.expiry] ?: 0, p[Keys.lock] ?: false, p[Keys.reconnect] ?: true, p[Keys.notifications] ?: true, p[Keys.role] ?: "client") }
+
+    val settings: Flow<HotspotSettings> = context.hotspotStore.data.map { prefs ->
+        HotspotSettings(
+            username = prefs[Keys.username] ?: "Guest",
+            avatar = prefs[Keys.avatar] ?: "🙂",
+            avatarImagePath = prefs[Keys.avatarImagePath],
+            darkTheme = prefs[Keys.dark] ?: false,
+            autoDeleteSeconds = prefs[Keys.expiry] ?: 0,
+            lockEnabled = prefs[Keys.lock] ?: false,
+            autoReconnect = prefs[Keys.reconnect] ?: true,
+            notifications = prefs[Keys.notifications] ?: true,
+            preferredRole = prefs[Keys.role] ?: "client",
+            chatDraft = prefs[Keys.chatDraft] ?: ""
+        )
+    }
+
     suspend fun update(transform: (HotspotSettings) -> HotspotSettings) {
-        context.hotspotStore.edit { p ->
-            val old = HotspotSettings(p[Keys.username] ?: "Guest", p[Keys.avatar] ?: "🙂", p[Keys.avatarImagePath], p[Keys.dark] ?: false, p[Keys.expiry] ?: 0, p[Keys.lock] ?: false, p[Keys.reconnect] ?: true, p[Keys.notifications] ?: true, p[Keys.role] ?: "client")
-            val n = transform(old); p[Keys.username] = n.username.take(32); p[Keys.avatar] = n.avatar.take(8); if (n.avatarImagePath == null) p.remove(Keys.avatarImagePath) else p[Keys.avatarImagePath] = n.avatarImagePath.take(512); p[Keys.dark] = n.darkTheme; p[Keys.expiry] = n.autoDeleteSeconds.coerceIn(-1, 86_400); p[Keys.lock] = n.lockEnabled; p[Keys.reconnect] = n.autoReconnect; p[Keys.notifications] = n.notifications; p[Keys.role] = n.preferredRole
+        context.hotspotStore.edit { prefs ->
+            val old = HotspotSettings(
+                username = prefs[Keys.username] ?: "Guest",
+                avatar = prefs[Keys.avatar] ?: "🙂",
+                avatarImagePath = prefs[Keys.avatarImagePath],
+                darkTheme = prefs[Keys.dark] ?: false,
+                autoDeleteSeconds = prefs[Keys.expiry] ?: 0,
+                lockEnabled = prefs[Keys.lock] ?: false,
+                autoReconnect = prefs[Keys.reconnect] ?: true,
+                notifications = prefs[Keys.notifications] ?: true,
+                preferredRole = prefs[Keys.role] ?: "client",
+                chatDraft = prefs[Keys.chatDraft] ?: ""
+            )
+            val next = transform(old)
+
+            prefs[Keys.username] = next.username.trim().take(32).ifBlank { "Guest" }
+            prefs[Keys.avatar] = next.avatar.take(8)
+            if (next.avatarImagePath.isNullOrBlank()) {
+                prefs.remove(Keys.avatarImagePath)
+            } else {
+                prefs[Keys.avatarImagePath] = next.avatarImagePath.take(512)
+            }
+            prefs[Keys.dark] = next.darkTheme
+            prefs[Keys.expiry] = next.autoDeleteSeconds.coerceIn(-1, 86_400)
+            prefs[Keys.lock] = next.lockEnabled
+            prefs[Keys.reconnect] = next.autoReconnect
+            prefs[Keys.notifications] = next.notifications
+            prefs[Keys.role] = next.preferredRole.take(16)
+            prefs[Keys.chatDraft] = next.chatDraft.take(20_000)
         }
     }
 }
