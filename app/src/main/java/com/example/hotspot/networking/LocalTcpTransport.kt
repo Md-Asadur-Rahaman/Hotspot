@@ -87,6 +87,10 @@ object LocalTcpTransport {
         private val closed = AtomicBoolean(false)
         @Volatile private var active: Session? = null
 
+        /** Remote client address, available only while a peer session is active. */
+        val remoteHost: String
+            get() = active?.socket?.inetAddress?.hostAddress.orEmpty()
+
         internal fun accept(onMessage: (String) -> Unit, onConnection: (Boolean) -> Unit) {
             Thread({
                 while (!closed.get()) {
