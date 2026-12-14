@@ -76,13 +76,19 @@ interface HotspotDao {
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun findMessage(id: String): MessageEntity?
 
+    @Query("SELECT attachmentPath FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= :now AND attachmentPath IS NOT NULL")
+    suspend fun expiredAttachmentPaths(now: Long = System.currentTimeMillis()): List<String>
+
     @Query("DELETE FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= :now")
     suspend fun deleteExpired(now: Long = System.currentTimeMillis())
+
+    @Query("SELECT attachmentPath FROM messages WHERE id IN (:ids) AND attachmentPath IS NOT NULL")
+    suspend fun attachmentPathsForIds(ids: List<String>): List<String>
 
     @Query("DELETE FROM messages WHERE id IN (:ids)")
     suspend fun deleteForMe(ids: List<String>)
 
-    @Query("UPDATE messages SET deletedForEveryone = 1, body = 'This message was deleted' WHERE id IN (:ids)")
+    @Query("UPDATE messages SET deletedForEveryone = 1, body = 'This message was deleted', attachmentPath = NULL WHERE id IN (:ids)")
     suspend fun markDeletedForEveryone(ids: List<String>)
 
     @Query("UPDATE messages SET status = :status WHERE id = :id")
