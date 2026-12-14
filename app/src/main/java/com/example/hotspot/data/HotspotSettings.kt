@@ -1,15 +1,27 @@
 package com.example.hotspot.data
 
 import android.content.Context
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
-private val Context.hotspotStore by preferencesDataStore(name = "hotspot_settings")
+/**
+ * A corruption handler prevents a damaged preferences file from crashing the app
+ * during startup. A normal settings update never clears existing preferences.
+ */
+private val Context.hotspotStore by preferencesDataStore(
+    name = "hotspot_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 data class HotspotSettings(
     val username: String = "Guest",
@@ -40,39 +52,33 @@ class HotspotSettingsStore(private val context: Context) {
         val chatDraft = stringPreferencesKey("chat_draft")
     }
 
-    val settings: Flow<HotspotSettings> = context.hotspotStore.data.map { prefs ->
-        HotspotSettings(
-            username = prefs[Keys.username] ?: "Guest",
-            avatar = prefs[Keys.avatar] ?: "🙂",
-            avatarImagePath = prefs[Keys.avatarImagePath],
-            darkTheme = prefs[Keys.dark] ?: false,
-            autoDeleteSeconds = prefs[Keys.expiry] ?: 0,
-            lockEnabled = prefs[Keys.lock] ?: false,
-            autoReconnect = prefs[Keys.reconnect] ?: true,
-            notifications = prefs[Keys.notifications] ?: true,
-            preferredRole = prefs[Keys.role] ?: "client",
-            chatDraft = prefs[Keys.chatDraft] ?: ""
-        )
-    }
+    private fun Preferences.toHotspotSettings(): HotspotSettings = HotspotSettings(
+        username = this[Keys.username] ?: "Guest",
+        avatar = this[Keys.avatar] ?: "🙂",
+        avatarImagePath = this[Keys.avatarImagePath],
+        darkTheme = this[Keys.dark] ?: false,
+        autoDeleteSeconds = this[Keys.expiry] ?: 0,
+        lockEnabled = this[Keys.lock] ?: false,
+        autoReconnect = this[Keys.reconnect] ?: true,
+        notifications = this[Keys.notifications] ?: true,
+        preferredRole = this[Keys.role] ?: "client",
+        chatDraft = this[Keys.chatDraft] ?: ""
+    )
 
+    /** Emits safe defaults if the preferences file is temporarily unreadable. */
+    val settings: Flow<HotspotSettings> = context.hotspotStore.data
+        .catch { failure ->
+            if (failure is IOException) emit(emptyPreferences()) else throw failure
+        }
+        .map { it.toHotspotSettings() }
+
+    /** Atomic DataStore edit; callers handle storage exceptions without crashing the UI. */
     suspend fun update(transform: (HotspotSettings) -> HotspotSettings) {
         context.hotspotStore.edit { prefs ->
-            val old = HotspotSettings(
-                username = prefs[Keys.username] ?: "Guest",
-                avatar = prefs[Keys.avatar] ?: "🙂",
-                avatarImagePath = prefs[Keys.avatarImagePath],
-                darkTheme = prefs[Keys.dark] ?: false,
-                autoDeleteSeconds = prefs[Keys.expiry] ?: 0,
-                lockEnabled = prefs[Keys.lock] ?: false,
-                autoReconnect = prefs[Keys.reconnect] ?: true,
-                notifications = prefs[Keys.notifications] ?: true,
-                preferredRole = prefs[Keys.role] ?: "client",
-                chatDraft = prefs[Keys.chatDraft] ?: ""
-            )
-            val next = transform(old)
+            val next = transform(prefs.toHotspotSettings())
 
             prefs[Keys.username] = next.username.trim().take(32).ifBlank { "Guest" }
-            prefs[Keys.avatar] = next.avatar.take(8)
+            prefs[Keys.avatar] = next.avatar.take(8).ifBlank { "🙂" }
             if (next.avatarImagePath.isNullOrBlank()) {
                 prefs.remove(Keys.avatarImagePath)
             } else {
@@ -83,7 +89,7 @@ class HotspotSettingsStore(private val context: Context) {
             prefs[Keys.lock] = next.lockEnabled
             prefs[Keys.reconnect] = next.autoReconnect
             prefs[Keys.notifications] = next.notifications
-            prefs[Keys.role] = next.preferredRole.take(16)
+            prefs[Keys.role] = next.preferredRole.take(16).ifBlank { "client" }
             prefs[Keys.chatDraft] = next.chatDraft.take(20_000)
         }
     }
