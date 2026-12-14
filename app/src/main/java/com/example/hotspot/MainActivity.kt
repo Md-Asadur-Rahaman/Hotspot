@@ -75,8 +75,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -139,6 +137,7 @@ import com.example.hotspot.networking.NsdDiscovery
 import com.example.hotspot.networking.WebRtcCallManager
 import com.example.hotspot.security.BiometricLock
 import com.example.hotspot.security.PinVault
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -269,10 +268,29 @@ class MainActivity : FragmentActivity() {
                     value = emptyList()
                 }
             }
-            var username by remember(settings.username) { mutableStateOf(settings.username) }
+            var username by remember { mutableStateOf(settings.username) }
+            LaunchedEffect(settings.username) {
+                if (username != settings.username) username = settings.username
+            }
             var hostAddress by remember { mutableStateOf("") }
             var hostPort by remember { mutableStateOf(8988) }
             var status by remember { mutableStateOf("অফলাইন") }
+
+            // DataStore write failures must be shown in the UI instead of escaping a
+            // Compose coroutine and force-closing the Activity.
+            suspend fun persistSettings(
+                transform: (HotspotSettings) -> HotspotSettings
+            ): Boolean {
+                return try {
+                    settingsStore.update(transform)
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    status = "Settings save failed: ${failure.message ?: "storage error"}"
+                    false
+                }
+            }
             var draft by remember(settings.chatDraft) { mutableStateOf(settings.chatDraft) }
             var peerName by remember { mutableStateOf("Peer") }
             var server by remember { mutableStateOf<LocalTcpTransport.Server?>(null) }
@@ -284,6 +302,8 @@ class MainActivity : FragmentActivity() {
             var qrHostAddress by remember { mutableStateOf("") }
             var qrError by remember { mutableStateOf("") }
             var unlocked by remember { mutableStateOf(!settings.lockEnabled) }
+            var lockPromptInProgress by remember { mutableStateOf(false) }
+            var lockPromptAttempted by remember { mutableStateOf(false) }
             var qr by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
             var selectedIds by remember { mutableStateOf(setOf<String>()) }
             var replyTo by remember { mutableStateOf<String?>(null) }
@@ -346,6 +366,24 @@ class MainActivity : FragmentActivity() {
             }
 
 
+            fun promptForAppUnlock() {
+                if (!settings.lockEnabled || unlocked || lockPromptInProgress || lockPromptAttempted) return
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+                lockPromptAttempted = true
+                lockPromptInProgress = true
+                runCatching {
+                    BiometricLock.prompt(this@MainActivity) { success ->
+                        unlocked = success
+                        lockPromptInProgress = false
+                        if (!success) pinError = "Authentication cancelled. Enter your PIN to unlock."
+                    }
+                }.onFailure { failure ->
+                    lockPromptInProgress = false
+                    lockPromptAttempted = false
+                    pinError = "Unlock error: ${failure.message ?: "use your PIN"}"
+                }
+            }
+
             val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                 if (granted) runCatching { voiceRecorder.start(); recording = true }
                     .onFailure { status = "Recording error: ${it.message}" }
@@ -353,7 +391,7 @@ class MainActivity : FragmentActivity() {
             val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> scannerOpen = granted }
             val cameraPagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> cameraOpen = granted }
             val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-                scope.launch { settingsStore.update { it.copy(notifications = granted) } }
+                scope.launch { persistSettings { it.copy(notifications = granted) } }
             }
             val callPermissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
@@ -459,8 +497,10 @@ class MainActivity : FragmentActivity() {
                         val targetPath = withContext(Dispatchers.IO) {
                             val mime = contentResolver.getType(uri).orEmpty()
                             require(mime.startsWith("image/")) { "Choose an image file" }
-                            val target = File(filesDir, "profile-avatar-${deviceId.take(12)}.img")
-                            val temporary = File(filesDir, "profile-avatar-${deviceId.take(12)}.tmp")
+                            val avatarToken = UUID.randomUUID().toString()
+                            val safeDeviceToken = deviceId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(12)
+                            val target = File(filesDir, "profile-avatar-$safeDeviceToken-$avatarToken.img")
+                            val temporary = File(filesDir, "profile-avatar-$safeDeviceToken-$avatarToken.tmp")
                             contentResolver.openInputStream(uri)?.use { input -> temporary.outputStream().use { output ->
                                 val buffer = ByteArray(16 * 1024)
                                 var total = 0L
@@ -479,11 +519,19 @@ class MainActivity : FragmentActivity() {
                             check(temporary.renameTo(target)) { "Cannot save profile image" }
                             target.absolutePath
                         }
-                        settingsStore.update { it.copy(avatarImagePath = targetPath) }
-                        runCatching { sendEvent(createProfileEvent(deviceId, username, settings.avatar, targetPath), client, server, database) }
+                        val saved = persistSettings { it.copy(avatarImagePath = targetPath) }
+                        if (saved) {
+                            runCatching {
+                                sendEvent(createProfileEvent(deviceId, username, settings.avatar, targetPath), client, server, database)
+                            }.onFailure { status = "Avatar saved locally; peer update failed: ${it.message}" }
+                        } else {
+                            withContext(Dispatchers.IO) { File(targetPath).delete() }
+                        }
                     }.onFailure {
                         withContext(Dispatchers.IO) {
-                            File(filesDir, "profile-avatar-${deviceId.take(12)}.tmp").delete()
+                            filesDir.listFiles { file ->
+                                file.name.startsWith("profile-avatar-") && file.name.endsWith(".tmp")
+                            }?.forEach { tempFile -> runCatching { tempFile.delete() } }
                         }
                         status = "Avatar error: ${it.message}"
                     }
@@ -562,7 +610,7 @@ class MainActivity : FragmentActivity() {
                     if (qrHostAddress !in localAddresses.map { it.address }) {
                         qrHostAddress = localAddresses.firstOrNull()?.address.orEmpty()
                     }
-                    settingsStore.update { it.copy(preferredRole = "host") }
+                    persistSettings { it.copy(preferredRole = "host") }
                     ContextCompat.startForegroundService(
                         this@MainActivity,
                         Intent(this@MainActivity, DiscoveryService::class.java)
@@ -589,7 +637,7 @@ class MainActivity : FragmentActivity() {
                     { peerTypingName = it; peerTypingAt = System.currentTimeMillis() },
                     { if (callManager?.isInCall == true) callManager?.hangUp(notifyPeer = false) }
                 )
-                settingsStore.update { it.copy(preferredRole = "client") }
+                persistSettings { it.copy(preferredRole = "client") }
             }
 
             suspend fun refreshLocalAddresses() {
@@ -620,10 +668,14 @@ class MainActivity : FragmentActivity() {
                 }
             }
             LaunchedEffect(settings.lockEnabled) {
-                if (settings.lockEnabled) {
+                if (!settings.lockEnabled) {
+                    unlocked = true
+                    lockPromptInProgress = false
+                    lockPromptAttempted = false
+                } else {
                     unlocked = false
-                    BiometricLock.prompt(this@MainActivity) { unlocked = it }
-                } else unlocked = true
+                    promptForAppUnlock()
+                }
             }
             DisposableEffect(Unit) {
                 val addressObserver = LifecycleEventObserver { _, event ->
@@ -636,13 +688,22 @@ class MainActivity : FragmentActivity() {
             }
             DisposableEffect(settings.lockEnabled) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (settings.lockEnabled && event == Lifecycle.Event.ON_STOP) {
-                        unlocked = false
-                    } else if (settings.lockEnabled && event == Lifecycle.Event.ON_START) {
-                        BiometricLock.prompt(this@MainActivity) { unlocked = it }
+                    when (event) {
+                        Lifecycle.Event.ON_STOP -> if (settings.lockEnabled) {
+                            unlocked = false
+                            lockPromptInProgress = false
+                            lockPromptAttempted = false
+                        }
+                        Lifecycle.Event.ON_RESUME -> if (settings.lockEnabled && !unlocked) {
+                            promptForAppUnlock()
+                        }
+                        else -> Unit
                     }
                 }
                 lifecycle.addObserver(observer)
+                if (settings.lockEnabled && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    promptForAppUnlock()
+                }
                 onDispose { lifecycle.removeObserver(observer) }
             }
             LaunchedEffect(tab, messages) {
@@ -680,7 +741,7 @@ class MainActivity : FragmentActivity() {
             LaunchedEffect(draft) {
                 delay(450)
                 if (draft != settings.chatDraft) {
-                    settingsStore.update { it.copy(chatDraft = draft) }
+                    persistSettings { it.copy(chatDraft = draft) }
                 }
             }
             LaunchedEffect(draft, client, server) {
@@ -838,7 +899,7 @@ class MainActivity : FragmentActivity() {
                                     modifier = Modifier.padding(start = 3.dp, end = 4.dp).size(36.dp)
                                 ) {
                                     IconButton(onClick = {
-                                        scope.launch { settingsStore.update { it.copy(darkTheme = !it.darkTheme) } }
+                                        scope.launch { persistSettings { it.copy(darkTheme = !it.darkTheme) } }
                                     }) {
                                         Icon(
                                             if (settings.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
@@ -849,28 +910,6 @@ class MainActivity : FragmentActivity() {
                             }
                         )
                     },
-                    bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = tab == 0,
-                                onClick = { tab = 0 },
-                                icon = { Icon(Icons.Default.Wifi, null) },
-                                label = { Text("Connect") }
-                            )
-                            NavigationBarItem(
-                                selected = tab == 1,
-                                onClick = { tab = 1 },
-                                icon = { Icon(Icons.Default.Chat, null) },
-                                label = { Text("Chat") }
-                            )
-                            NavigationBarItem(
-                                selected = tab == 2,
-                                onClick = { tab = 2 },
-                                icon = { Icon(Icons.Default.Settings, null) },
-                                label = { Text("Settings") }
-                            )
-                        }
-                    }
                 ) { padding ->
                     Column(
                         Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp, vertical = 12.dp).then(
@@ -982,7 +1021,7 @@ class MainActivity : FragmentActivity() {
                                                     server = null
                                                     discovery.stopPublishing()
                                                     stopService(Intent(this@MainActivity, DiscoveryService::class.java))
-                                                    scope.launch { settingsStore.update { it.copy(preferredRole = "manual") } }
+                                                    scope.launch { persistSettings { it.copy(preferredRole = "manual") } }
                                                     status = "Host stopped"
                                                 },
                                                 modifier = Modifier.fillMaxWidth()
@@ -1031,7 +1070,7 @@ class MainActivity : FragmentActivity() {
                                                     if (callManager?.isInCall == true) callManager?.hangUp(notifyPeer = false)
                                                     client?.close()
                                                     client = null
-                                                    scope.launch { settingsStore.update { it.copy(preferredRole = "manual") } }
+                                                    scope.launch { persistSettings { it.copy(preferredRole = "manual") } }
                                                     status = "Client disconnected"
                                                 },
                                                 modifier = Modifier.fillMaxWidth()
@@ -1413,12 +1452,14 @@ class MainActivity : FragmentActivity() {
                                                     selected = settings.avatar == emoji,
                                                     onClick = {
                                                         scope.launch {
-                                                            settingsStore.update { it.copy(avatar = emoji) }
-                                                            runCatching {
-                                                                sendEvent(
-                                                                    createProfileEvent(deviceId, username, emoji, settings.avatarImagePath),
-                                                                    client, server, database
-                                                                )
+                                                            val saved = persistSettings { it.copy(avatar = emoji) }
+                                                            if (saved) {
+                                                                runCatching {
+                                                                    sendEvent(
+                                                                        createProfileEvent(deviceId, username, emoji, settings.avatarImagePath),
+                                                                        client, server, database
+                                                                    )
+                                                                }.onFailure { status = "Avatar saved locally; peer update failed: ${it.message}" }
                                                             }
                                                         }
                                                     },
@@ -1431,14 +1472,20 @@ class MainActivity : FragmentActivity() {
                                             Button(onClick = {
                                                 scope.launch {
                                                     val clean = username.trim().ifBlank { "Guest" }
-                                                    settingsStore.update { it.copy(username = clean) }
-                                                    runCatching {
-                                                        sendEvent(
-                                                            createProfileEvent(deviceId, clean, settings.avatar, settings.avatarImagePath),
-                                                            client, server, database
-                                                        )
+                                                    val saved = persistSettings { it.copy(username = clean) }
+                                                    if (saved) {
+                                                        val peerUpdate = runCatching {
+                                                            sendEvent(
+                                                                createProfileEvent(deviceId, clean, settings.avatar, settings.avatarImagePath),
+                                                                client, server, database
+                                                            )
+                                                        }
+                                                        status = if (peerUpdate.isSuccess) {
+                                                            "Profile saved"
+                                                        } else {
+                                                            "Profile saved locally; peer update failed: ${peerUpdate.exceptionOrNull()?.message}"
+                                                        }
                                                     }
-                                                    status = "Profile saved"
                                                 }
                                             }) { Text("Save profile") }
                                         }
@@ -1601,16 +1648,16 @@ class MainActivity : FragmentActivity() {
                                     Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Text("Appearance & behavior", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                                         SettingSwitch("Dark theme", settings.darkTheme) { value ->
-                                            scope.launch { settingsStore.update { it.copy(darkTheme = value) } }
+                                            scope.launch { persistSettings { it.copy(darkTheme = value) } }
                                         }
                                         SettingSwitch("Auto reconnect to saved Host", settings.autoReconnect) { value ->
-                                            scope.launch { settingsStore.update { it.copy(autoReconnect = value) } }
+                                            scope.launch { persistSettings { it.copy(autoReconnect = value) } }
                                         }
                                         SettingSwitch("Notifications / connection alerts", settings.notifications) { value ->
                                             if (value && Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                                                 notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                                             } else {
-                                                scope.launch { settingsStore.update { it.copy(notifications = value) } }
+                                                scope.launch { persistSettings { it.copy(notifications = value) } }
                                             }
                                         }
                                     }
@@ -1626,7 +1673,7 @@ class MainActivity : FragmentActivity() {
                                                 pinError = "Set a PIN before enabling app lock"
                                             } else {
                                                 scope.launch {
-                                                    settingsStore.update { it.copy(lockEnabled = value) }
+                                                    persistSettings { it.copy(lockEnabled = value) }
                                                     unlocked = !value
                                                 }
                                             }
@@ -1642,7 +1689,7 @@ class MainActivity : FragmentActivity() {
                                             listOf(0, -1, 10, 60, 3600).forEach { seconds ->
                                                 FilterChip(
                                                     selected = settings.autoDeleteSeconds == seconds,
-                                                    onClick = { scope.launch { settingsStore.update { it.copy(autoDeleteSeconds = seconds) } } },
+                                                    onClick = { scope.launch { persistSettings { it.copy(autoDeleteSeconds = seconds) } } },
                                                     label = { Text(when (seconds) {
                                                         0 -> "Off"
                                                         -1 -> "After read"
@@ -1881,7 +1928,7 @@ class MainActivity : FragmentActivity() {
                             ) ?: error("Invalid profile image")
                             try {
                                 val safeId = event.deviceId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(48)
-                                val target = File(filesDir, "peer-avatar-$safeId.jpg")
+                                val target = File(filesDir, "peer-avatar-$safeId-${System.currentTimeMillis()}.jpg")
                                 target.outputStream().use { out ->
                                     val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, 256, 256, true)
                                     try {
@@ -1993,9 +2040,10 @@ class MainActivity : FragmentActivity() {
                 withContext(Dispatchers.IO) { decodeAvatarBitmap(path) }
             }
         }
-        DisposableEffect(bitmap) {
-            onDispose { bitmap?.recycle() }
-        }
+        // Do not manually recycle a Bitmap while Compose may still be drawing its
+        // ImageBitmap wrapper. Let the Android bitmap be reclaimed after it is no
+        // longer referenced; this avoids "trying to use a recycled bitmap" crashes
+        // when the profile image is replaced during recomposition.
         return bitmap
     }
 
