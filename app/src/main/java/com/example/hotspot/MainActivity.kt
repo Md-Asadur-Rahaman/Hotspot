@@ -1673,8 +1673,14 @@ class MainActivity : FragmentActivity() {
                                                 pinError = "Set a PIN before enabling app lock"
                                             } else {
                                                 scope.launch {
-                                                    persistSettings { it.copy(lockEnabled = value) }
-                                                    unlocked = !value
+                                                    val saved = persistSettings { it.copy(lockEnabled = value) }
+                                                    if (saved) {
+                                                        unlocked = !value
+                                                        if (!value) {
+                                                            lockPromptInProgress = false
+                                                            lockPromptAttempted = false
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -2001,7 +2007,11 @@ class MainActivity : FragmentActivity() {
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth !in 1..8192 || bounds.outHeight !in 1..8192) return null
         val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 512)
-        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            inDither = true
+        })
     }
 
     private suspend fun createProfileEvent(
@@ -2036,14 +2046,23 @@ class MainActivity : FragmentActivity() {
     @Composable
     private fun rememberAvatarBitmap(path: String?): android.graphics.Bitmap? {
         val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = path) {
-            value = if (path.isNullOrBlank()) null else {
+            val decoded = if (path.isNullOrBlank()) null else {
                 withContext(Dispatchers.IO) { decodeAvatarBitmap(path) }
             }
+            value = decoded
         }
-        // Do not manually recycle a Bitmap while Compose may still be drawing its
-        // ImageBitmap wrapper. Let the Android bitmap be reclaimed after it is no
-        // longer referenced; this avoids "trying to use a recycled bitmap" crashes
-        // when the profile image is replaced during recomposition.
+
+        // Each call owns its decoded bitmap. Dispose it only when this path is
+        // replaced or the composable leaves the screen; this bounds native bitmap
+        // memory without recycling an image while Compose is still displaying it.
+        DisposableEffect(bitmap) {
+            val ownedBitmap = bitmap
+            onDispose {
+                if (ownedBitmap != null && !ownedBitmap.isRecycled) {
+                    ownedBitmap.recycle()
+                }
+            }
+        }
         return bitmap
     }
 
