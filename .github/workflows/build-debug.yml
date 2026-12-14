@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   debug:
-    name: Diagnose, Test and Build Debug APK
+    name: KSP, Test and Build Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -31,14 +31,15 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Verify Android project and SDK
+      - name: Verify project and Android SDK
         shell: bash
         run: |
           set -euo pipefail
           test -f ./gradlew || { echo "ERROR: gradlew is missing"; exit 1; }
           test -f gradle/wrapper/gradle-wrapper.properties || { echo "ERROR: Gradle wrapper properties are missing"; exit 1; }
-          test -f settings.gradle.kts -o -f settings.gradle || { echo "ERROR: settings.gradle(.kts) is missing"; exit 1; }
-          test -f app/build.gradle.kts -o -f app/build.gradle || { echo "ERROR: app Gradle file is missing"; exit 1; }
+          test -f settings.gradle.kts -o -f settings.gradle || { echo "ERROR: Gradle settings file is missing"; exit 1; }
+          test -f build.gradle.kts || { echo "ERROR: Root build.gradle.kts is missing"; exit 1; }
+          test -f app/build.gradle.kts || { echo "ERROR: app/build.gradle.kts is missing"; exit 1; }
           chmod +x ./gradlew
 
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -46,7 +47,20 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           mkdir -p .ci-logs
-          echo "Repository and SDK paths verified."
+
+          if grep -q 'org.jetbrains.kotlin.kapt' app/build.gradle.kts; then
+            echo "ERROR: KAPT plugin is still enabled in app/build.gradle.kts. Replace it with KSP."
+            exit 1
+          fi
+          if ! grep -q 'com.google.devtools.ksp' app/build.gradle.kts; then
+            echo "ERROR: KSP plugin is not enabled in app/build.gradle.kts."
+            exit 1
+          fi
+          if ! grep -q 'ksp("androidx.room:room-compiler' app/build.gradle.kts; then
+            echo "ERROR: Room compiler is not configured with ksp(...)."
+            exit 1
+          fi
+          echo "Project and KSP configuration verified."
 
       - name: Install Android SDK 36 components
         shell: bash
@@ -54,61 +68,74 @@ jobs:
           set -euo pipefail
           SDK="$ANDROID_HOME"
           SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager -print 2>/dev/null | sort -V | tail -n 1 || true)"
-          test -n "$SDKMANAGER" || { echo "ERROR: sdkmanager not found under $SDK/cmdline-tools"; exit 1; }
-
+          test -n "$SDKMANAGER" || { echo "ERROR: sdkmanager not found"; exit 1; }
           yes | bash "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null || true
           bash "$SDKMANAGER" --sdk_root="$SDK" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
-
+            "platform-tools" "platforms;android-36" "build-tools;36.0.0"
           test -d "$SDK/platforms/android-36"
           test -d "$SDK/build-tools/36.0.0"
           echo "Android SDK 36 is ready."
 
-      - name: Show toolchain and dependency configuration
+      - name: Show toolchain versions
         shell: bash
         run: |
           set -euo pipefail
           java -version 2>&1 | tee .ci-logs/java-version.log
           ./gradlew --version --no-daemon --console=plain 2>&1 | tee .ci-logs/gradle-version.log
-          grep -nE 'media3|webrtc-sdk|room-compiler|compose-bom' app/build.gradle.kts \
-            | tee .ci-logs/key-dependencies.log || true
+          grep -nE 'ksp|kapt|room-compiler|kotlin' build.gradle.kts app/build.gradle.kts \
+            | tee .ci-logs/processor-configuration.log || true
 
-      # Keep each Gradle phase separate so the first real failure is obvious.
-      - name: Compile Debug Kotlin
-        id: compile
+      # Run KSP as a separate phase. --info captures the processor diagnostics.
+      - name: Run Room KSP processor
+        id: ksp
         continue-on-error: true
         shell: bash
         run: |
           set -uo pipefail
-          ./gradlew :app:compileDebugKotlin --no-daemon --stacktrace --console=plain \
+          ./gradlew :app:kspDebugKotlin \
+            --no-daemon --stacktrace --info --console=plain \
+            2>&1 | tee .ci-logs/ksp-debug.log
+          result=${PIPESTATUS[0]}
+          echo "exit_code=$result" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Compile Debug Kotlin
+        id: compile
+        if: steps.ksp.outputs.exit_code == '0'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          ./gradlew :app:compileDebugKotlin \
+            --no-daemon --stacktrace --info --console=plain \
             2>&1 | tee .ci-logs/compile-debug-kotlin.log
           result=${PIPESTATUS[0]}
           echo "exit_code=$result" >> "$GITHUB_OUTPUT"
           exit 0
 
-      - name: Compile Debug Unit Tests
+      - name: Run Debug unit tests
         id: tests
         if: steps.compile.outputs.exit_code == '0'
         continue-on-error: true
         shell: bash
         run: |
           set -uo pipefail
-          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace --console=plain \
-            2>&1 | tee .ci-logs/test-debug-unit-test.log
+          ./gradlew :app:testDebugUnitTest \
+            --no-daemon --stacktrace --info --console=plain \
+            2>&1 | tee .ci-logs/test-debug.log
           result=${PIPESTATUS[0]}
           echo "exit_code=$result" >> "$GITHUB_OUTPUT"
           exit 0
 
       - name: Assemble Debug APK
         id: assemble
-        if: steps.compile.outputs.exit_code == '0' && steps.tests.outputs.exit_code == '0'
+        if: steps.tests.outputs.exit_code == '0'
         continue-on-error: true
         shell: bash
         run: |
           set -uo pipefail
-          ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain \
+          ./gradlew :app:assembleDebug \
+            --no-daemon --stacktrace --info --console=plain \
             2>&1 | tee .ci-logs/assemble-debug.log
           result=${PIPESTATUS[0]}
           echo "exit_code=$result" >> "$GITHUB_OUTPUT"
@@ -127,21 +154,10 @@ jobs:
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           test -x "$APKSIGNER" || { echo "ERROR: apksigner not found"; exit 1; }
           for apk in "${APKS[@]}"; do
-            echo "Verifying $apk"
             "$APKSIGNER" verify --verbose --print-certs "$apk"
             ls -lh "$apk"
           done
           echo "APK signature verification passed."
-
-      - name: Run Android lint report
-        if: steps.compile.outputs.exit_code == '0'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -uo pipefail
-          ./gradlew :app:lintDebug --no-daemon --stacktrace --console=plain \
-            2>&1 | tee .ci-logs/lint-debug.log
-          exit 0
 
       - name: Upload Debug APK
         if: steps.verify.outcome == 'success'
@@ -152,15 +168,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload build diagnostics
+      - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Hotspot-Debug-Build-Logs-${{ github.run_number }}
+          name: Hotspot-Debug-Diagnostics-${{ github.run_number }}
           path: |
             .ci-logs/*.log
+            app/build/reports/ksp/**
             app/build/reports/tests/testDebugUnitTest/**
-            app/build/reports/lint-results-debug.html
           if-no-files-found: warn
           retention-days: 14
 
@@ -168,22 +184,25 @@ jobs:
         if: always()
         shell: bash
         env:
+          KSP_RESULT: ${{ steps.ksp.outputs.exit_code }}
           COMPILE_RESULT: ${{ steps.compile.outputs.exit_code }}
           TEST_RESULT: ${{ steps.tests.outputs.exit_code }}
           ASSEMBLE_RESULT: ${{ steps.assemble.outputs.exit_code }}
           VERIFY_RESULT: ${{ steps.verify.outcome }}
         run: |
           {
-            echo "## Hotspot Debug Build Diagnostics"
-            echo "- Kotlin compile exit code: ${COMPILE_RESULT:-not run}"
-            echo "- Unit test exit code: ${TEST_RESULT:-not run}"
-            echo "- APK assemble exit code: ${ASSEMBLE_RESULT:-not run}"
-            echo "- APK signature verification: ${VERIFY_RESULT:-not run}"
+            echo "## Hotspot Debug Build"
+            echo "- Room KSP: ${KSP_RESULT:-not run}"
+            echo "- Kotlin compile: ${COMPILE_RESULT:-not run}"
+            echo "- Unit tests: ${TEST_RESULT:-not run}"
+            echo "- APK assembly: ${ASSEMBLE_RESULT:-not run}"
+            echo "- Signature verification: ${VERIFY_RESULT:-not run}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [[ "${COMPILE_RESULT:-}" != "0" || "${TEST_RESULT:-}" != "0" || "${ASSEMBLE_RESULT:-}" != "0" || "${VERIFY_RESULT:-}" != "success" ]]; then
-            echo "BUILD FAILED: Open the diagnostic artifact and inspect the first failing log."
+          if [[ "$KSP_RESULT" != "0" || "$COMPILE_RESULT" != "0" || \
+                "$TEST_RESULT" != "0" || "$ASSEMBLE_RESULT" != "0" || \
+                "$VERIFY_RESULT" != "success" ]]; then
+            echo "Debug build failed. Download Hotspot-Debug-Diagnostics and inspect ksp-debug.log first."
             exit 1
           fi
-
-          echo "BUILD SUCCESSFUL: Debug APK generated and verified."
+          echo "Debug APK built and signature verified."
