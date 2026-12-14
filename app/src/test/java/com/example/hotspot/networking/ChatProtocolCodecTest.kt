@@ -14,6 +14,35 @@ class ChatProtocolCodecTest {
         assertEquals(source, ChatProtocolCodec.decode(ChatProtocolCodec.encode(source)))
     }
 
+
+    @Test fun typingEventCarriesDisplayName() {
+        val source = ChatEvent.Typing(true, "Asadur")
+        assertEquals(source, ChatProtocolCodec.decode(ChatProtocolCodec.encode(source)))
+    }
+
+    @Test fun webrtcCallOfferRoundTrips() {
+        val source = ChatEvent.CallSignal(
+            callId = "call-12345678",
+            action = "offer",
+            isVideo = true,
+            sdpType = "offer",
+            sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1"
+        )
+        assertEquals(source, ChatProtocolCodec.decode(ChatProtocolCodec.encode(source)))
+    }
+
+    @Test fun webrtcIceCandidateRoundTrips() {
+        val source = ChatEvent.CallSignal(
+            callId = "call-12345678",
+            action = "candidate",
+            isVideo = false,
+            candidate = "candidate:1 1 UDP 2122260223 192.168.43.10 50000 typ host",
+            sdpMid = "0",
+            sdpMLineIndex = 0
+        )
+        assertEquals(source, ChatProtocolCodec.decode(ChatProtocolCodec.encode(source)))
+    }
+
     @Test fun deliveryReceiptRoundTrips() {
         val source = ChatEvent.Receipt("message-123", ChatEvent.Receipt.State.DELIVERED)
         assertEquals(source, ChatProtocolCodec.decode(ChatProtocolCodec.encode(source)))
