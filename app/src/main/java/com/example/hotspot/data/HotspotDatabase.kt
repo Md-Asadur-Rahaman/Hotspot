@@ -1,6 +1,7 @@
 package com.example.hotspot.data
 
 import androidx.room.Dao
+import androidx.room.ColumnInfo
 import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Index
@@ -19,7 +20,7 @@ data class PeerEntity(
     val publicKey: String,
     val lastSeen: Long,
     val port: Int = 8988,
-    val avatarImagePath: String? = null
+    @ColumnInfo(defaultValue = "NULL") val avatarImagePath: String? = null
 )
 
 @Entity(
@@ -50,7 +51,7 @@ data class OutboxEntity(
     @PrimaryKey val eventId: String,
     val frame: String,
     val createdAt: Long = System.currentTimeMillis(),
-    val awaitReceipt: Boolean = false
+    @ColumnInfo(defaultValue = "0") val awaitReceipt: Boolean = false
 )
 
 @Dao
