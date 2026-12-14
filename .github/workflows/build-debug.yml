@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-debug:
-    name: Kotlin 2.2.10, KSP, Tests and Debug APK
+    name: Kotlin 2.2.10, Room KSP, Tests and Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -31,40 +31,54 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Verify project and aligned plugin versions
+      - name: Verify project and aligned plugin/dependency versions
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p .ci-logs
+
           test -f ./gradlew || { echo 'ERROR: gradlew is missing'; exit 1; }
           test -f gradle/wrapper/gradle-wrapper.properties || { echo 'ERROR: Gradle wrapper properties missing'; exit 1; }
           test -f settings.gradle.kts -o -f settings.gradle || { echo 'ERROR: Gradle settings file missing'; exit 1; }
           test -f build.gradle.kts || { echo 'ERROR: Root build.gradle.kts missing'; exit 1; }
           test -f app/build.gradle.kts || { echo 'ERROR: app/build.gradle.kts missing'; exit 1; }
           chmod +x ./gradlew
-          mkdir -p .ci-logs
 
           grep -Fq 'id("org.jetbrains.kotlin.android") version "2.2.10"' build.gradle.kts || {
-            echo 'ERROR: Kotlin Android plugin is not pinned to 2.2.10.'
-            exit 1
+            echo 'ERROR: Kotlin Android plugin must be 2.2.10.'; exit 1;
           }
           grep -Fq 'id("org.jetbrains.kotlin.plugin.compose") version "2.2.10"' build.gradle.kts || {
-            echo 'ERROR: Compose compiler plugin is not pinned to 2.2.10.'
-            exit 1
+            echo 'ERROR: Compose plugin must be 2.2.10.'; exit 1;
           }
           grep -Fq 'id("com.google.devtools.ksp") version "2.2.10-2.0.2"' build.gradle.kts || {
-            echo 'ERROR: KSP plugin is not pinned to 2.2.10-2.0.2.'
-            exit 1
+            echo 'ERROR: KSP plugin must be 2.2.10-2.0.2.'; exit 1;
           }
           grep -Fq 'id("com.google.devtools.ksp")' app/build.gradle.kts || {
-            echo 'ERROR: KSP is not applied in the app module.'
-            exit 1
+            echo 'ERROR: KSP is not applied in the app module.'; exit 1;
           }
-          grep -Fq 'ksp("androidx.room:room-compiler:2.6.1")' app/build.gradle.kts || {
-            echo 'ERROR: Room compiler must use ksp(...).'
-            exit 1
+
+          # Read the Room version variable and validate all three Room artifacts
+          # against that variable. Do not hard-code an old version in this check.
+          ROOM_VERSION="$(sed -nE 's/^[[:space:]]*val roomVersion = "([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts | head -n 1)"
+          test -n "$ROOM_VERSION" || {
+            echo 'ERROR: val roomVersion is missing from app/build.gradle.kts.'; exit 1;
           }
-          if grep -Eq 'org.jetbrains.kotlin.kapt|kapt\(' app/build.gradle.kts; then
-            echo 'ERROR: Old KAPT configuration remains in app/build.gradle.kts.'
+          test "$ROOM_VERSION" = '2.8.5' || {
+            echo "ERROR: Expected Room 2.8.5, found $ROOM_VERSION."; exit 1;
+          }
+
+          grep -Eq 'implementation\("androidx\.room:room-runtime:\$roomVersion"\)' app/build.gradle.kts || {
+            echo 'ERROR: Room runtime must use $roomVersion.'; exit 1;
+          }
+          grep -Eq 'implementation\("androidx\.room:room-ktx:\$roomVersion"\)' app/build.gradle.kts || {
+            echo 'ERROR: Room KTX must use $roomVersion.'; exit 1;
+          }
+          grep -Eq 'ksp\("androidx\.room:room-compiler:\$roomVersion"\)' app/build.gradle.kts || {
+            echo 'ERROR: Room compiler must use ksp(...:$roomVersion).'; exit 1;
+          }
+
+          if grep -Eq 'org\.jetbrains\.kotlin\.kapt|(^|[[:space:]])kapt\(' app/build.gradle.kts; then
+            echo 'ERROR: KAPT remains in app/build.gradle.kts; Room must use KSP.'
             exit 1
           fi
 
@@ -73,8 +87,10 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          echo 'Project Gradle plugin versions are aligned.'
-          grep -E 'distributionUrl=' gradle/wrapper/gradle-wrapper.properties
+          echo "Kotlin: 2.2.10" | tee .ci-logs/configuration.log
+          echo "KSP: 2.2.10-2.0.2" | tee -a .ci-logs/configuration.log
+          echo "Room: $ROOM_VERSION" | tee -a .ci-logs/configuration.log
+          grep -E 'distributionUrl=' gradle/wrapper/gradle-wrapper.properties | tee -a .ci-logs/configuration.log
 
       - name: Install Android SDK 36 components
         shell: bash
@@ -110,27 +126,38 @@ jobs:
             --console=plain 2>&1 | tee .ci-logs/kotlin-stdlib-insight.log
 
           grep -Eq 'org\.jetbrains\.kotlin:kotlin-stdlib:2\.2\.10([[:space:]]|$)' .ci-logs/kotlin-stdlib-insight.log || {
-            echo 'ERROR: Expected kotlin-stdlib 2.2.10 was not selected. Inspect dependency insight log.'
-            exit 1
+            echo 'ERROR: kotlin-stdlib 2.2.10 was not selected.'; exit 1;
           }
 
-      - name: Build Debug APK
-        id: assemble
+      - name: Run Room KSP processor
+        id: ksp
         shell: bash
         run: |
-          set -uo pipefail
-          set +e
-          ./gradlew --no-daemon clean :app:assembleDebug \
-            --stacktrace \
-            --console=plain 2>&1 | tee .ci-logs/gradle-debug-assemble.log
-          result=${PIPESTATUS[0]}
-          set -e
-          echo "Gradle assemble exit code: $result"
-          exit "$result"
+          set -euo pipefail
+          ./gradlew --no-daemon clean :app:kspDebugKotlin \
+            --stacktrace --console=plain 2>&1 | tee .ci-logs/gradle-ksp-debug.log
+
+      - name: Run Debug unit tests
+        id: tests
+        if: steps.ksp.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :app:testDebugUnitTest \
+            --stacktrace --console=plain 2>&1 | tee .ci-logs/gradle-debug-tests.log
+
+      - name: Assemble Debug APK
+        id: assemble
+        if: steps.tests.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :app:assembleDebug \
+            --stacktrace --console=plain 2>&1 | tee .ci-logs/gradle-debug-assemble.log
 
       - name: Verify Debug APK signature
         id: verify
-        if: success()
+        if: steps.assemble.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -146,28 +173,28 @@ jobs:
             ls -lh "$apk"
           done
 
-      - name: Upload Debug APK
-        if: success() && steps.assemble.outcome == 'success' && steps.verify.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: Hotspot-Debug-APK-${{ github.run_number }}
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Run Debug unit tests
-        id: tests
+      - name: Run Android lint (report-only)
+        id: lint
         if: steps.assemble.outcome == 'success'
         continue-on-error: true
         shell: bash
         run: |
           set -uo pipefail
           set +e
-          ./gradlew --no-daemon :app:testDebugUnitTest --stacktrace --console=plain 2>&1 | tee .ci-logs/gradle-debug-tests.log
+          ./gradlew --no-daemon :app:lintDebug --stacktrace --console=plain 2>&1 | tee .ci-logs/gradle-lint-debug.log
           result=${PIPESTATUS[0]}
           set -e
-          echo "Unit test exit code: $result"
+          echo "Lint exit code: $result"
           exit "$result"
+
+      - name: Upload Debug APK
+        if: steps.verify.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hotspot-Debug-APK-${{ github.run_number }}
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload diagnostic logs
         if: always()
@@ -178,6 +205,8 @@ jobs:
             .ci-logs/*.log
             app/build/reports/tests/testDebugUnitTest/**
             app/build/reports/ksp/**
+            app/build/tmp/kspDebugKotlin/**
+            app/build/reports/lint-results-debug.*
           if-no-files-found: warn
           retention-days: 14
 
@@ -185,20 +214,25 @@ jobs:
         if: always()
         shell: bash
         env:
+          KSP_OUTCOME: ${{ steps.ksp.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
           ASSEMBLE_OUTCOME: ${{ steps.assemble.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
-          TEST_OUTCOME: ${{ steps.tests.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
         run: |
           {
-            echo '## Hotspot Debug APK'
-            echo "- Kotlin compiler / stdlib target: **2.2.10**"
-            echo "- KSP: **2.2.10-2.0.2**"
-            echo "- Assemble: **${ASSEMBLE_OUTCOME:-not run}**"
-            echo "- Signature verification: **${VERIFY_OUTCOME:-not run}**"
+            echo '## Hotspot Debug APK build'
+            echo '- Kotlin: **2.2.10**'
+            echo '- KSP: **2.2.10-2.0.2**'
+            echo '- Room: **2.8.5**'
+            echo "- KSP: **${KSP_OUTCOME:-not run}**"
             echo "- Unit tests: **${TEST_OUTCOME:-not run}**"
+            echo "- Assemble: **${ASSEMBLE_OUTCOME:-not run}**"
+            echo "- Signature: **${VERIFY_OUTCOME:-not run}**"
+            echo "- Lint: **${LINT_OUTCOME:-not run}**"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "${ASSEMBLE_OUTCOME:-}" == 'success' && "${VERIFY_OUTCOME:-}" == 'success' ]]; then
-            echo 'Debug APK generated and signed.' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${KSP_OUTCOME:-}" == 'success' && "${TEST_OUTCOME:-}" == 'success' && "${ASSEMBLE_OUTCOME:-}" == 'success' && "${VERIFY_OUTCOME:-}" == 'success' ]]; then
+            echo 'Debug APK built and signature verified.' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'Debug APK was not generated. Download Hotspot-Debug-Diagnostics and inspect the logs.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Build did not complete. Download Hotspot-Debug-Diagnostics and inspect the first failed step.' >> "$GITHUB_STEP_SUMMARY"
           fi
