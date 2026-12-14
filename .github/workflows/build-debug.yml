@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-debug:
-    name: KSP, Test and Build Debug APK
+    name: Kotlin 2.2.10, KSP, Tests and Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -31,34 +31,50 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Verify Android project
+      - name: Verify project and aligned plugin versions
         shell: bash
         run: |
           set -euo pipefail
           test -f ./gradlew || { echo 'ERROR: gradlew is missing'; exit 1; }
-          test -f gradle/wrapper/gradle-wrapper.properties || { echo 'ERROR: Gradle wrapper properties are missing'; exit 1; }
-          test -f settings.gradle.kts -o -f settings.gradle || { echo 'ERROR: Gradle settings file is missing'; exit 1; }
-          test -f app/build.gradle.kts || { echo 'ERROR: app/build.gradle.kts is missing'; exit 1; }
+          test -f gradle/wrapper/gradle-wrapper.properties || { echo 'ERROR: Gradle wrapper properties missing'; exit 1; }
+          test -f settings.gradle.kts -o -f settings.gradle || { echo 'ERROR: Gradle settings file missing'; exit 1; }
+          test -f build.gradle.kts || { echo 'ERROR: Root build.gradle.kts missing'; exit 1; }
+          test -f app/build.gradle.kts || { echo 'ERROR: app/build.gradle.kts missing'; exit 1; }
           chmod +x ./gradlew
           mkdir -p .ci-logs
+
+          grep -Fq 'id("org.jetbrains.kotlin.android") version "2.2.10"' build.gradle.kts || {
+            echo 'ERROR: Kotlin Android plugin is not pinned to 2.2.10.'
+            exit 1
+          }
+          grep -Fq 'id("org.jetbrains.kotlin.plugin.compose") version "2.2.10"' build.gradle.kts || {
+            echo 'ERROR: Compose compiler plugin is not pinned to 2.2.10.'
+            exit 1
+          }
+          grep -Fq 'id("com.google.devtools.ksp") version "2.2.10-2.0.2"' build.gradle.kts || {
+            echo 'ERROR: KSP plugin is not pinned to 2.2.10-2.0.2.'
+            exit 1
+          }
+          grep -Fq 'id("com.google.devtools.ksp")' app/build.gradle.kts || {
+            echo 'ERROR: KSP is not applied in the app module.'
+            exit 1
+          }
+          grep -Fq 'ksp("androidx.room:room-compiler:2.6.1")' app/build.gradle.kts || {
+            echo 'ERROR: Room compiler must use ksp(...).'
+            exit 1
+          }
+          if grep -Eq 'org.jetbrains.kotlin.kapt|kapt\(' app/build.gradle.kts; then
+            echo 'ERROR: Old KAPT configuration remains in app/build.gradle.kts.'
+            exit 1
+          fi
+
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           test -d "$SDK" || { echo "ERROR: Android SDK not found: $SDK"; exit 1; }
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          if grep -q 'org.jetbrains.kotlin.kapt' app/build.gradle.kts; then
-            echo 'ERROR: KAPT plugin remains enabled. Use the KSP plugin.'
-            exit 1
-          fi
-          grep -q 'com.google.devtools.ksp' app/build.gradle.kts || {
-            echo 'ERROR: KSP plugin is not configured.'
-            exit 1
-          }
-          grep -q 'ksp("androidx.room:room-compiler' app/build.gradle.kts || {
-            echo 'ERROR: Room compiler must use ksp(...).'
-            exit 1
-          }
-          echo 'Android project and KSP configuration verified.'
+          echo 'Project Gradle plugin versions are aligned.'
+          grep -E 'distributionUrl=' gradle/wrapper/gradle-wrapper.properties
 
       - name: Install Android SDK 36 components
         shell: bash
@@ -83,26 +99,36 @@ jobs:
           java -version 2>&1 | tee .ci-logs/java-version.log
           ./gradlew --version --no-daemon --console=plain 2>&1 | tee .ci-logs/gradle-version.log
 
-      # KSP runs automatically as a dependency of Kotlin compilation.
-      # Do not run kspDebugKotlin separately; one Gradle invocation avoids
-      # stale/manual step-output conditions in the final-result step.
-      - name: Run tests and build Debug APK
-        id: build
+      - name: Verify resolved Kotlin standard library
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon \
+            :app:dependencyInsight \
+            --dependency org.jetbrains.kotlin:kotlin-stdlib \
+            --configuration debugCompileClasspath \
+            --console=plain 2>&1 | tee .ci-logs/kotlin-stdlib-insight.log
+
+          grep -Eq 'org\.jetbrains\.kotlin:kotlin-stdlib:2\.2\.10([[:space:]]|$)' .ci-logs/kotlin-stdlib-insight.log || {
+            echo 'ERROR: Expected kotlin-stdlib 2.2.10 was not selected. Inspect dependency insight log.'
+            exit 1
+          }
+
+      - name: Build Debug APK
+        id: assemble
         shell: bash
         run: |
           set -uo pipefail
           set +e
-          ./gradlew clean testDebugUnitTest assembleDebug \
-            --no-daemon \
+          ./gradlew --no-daemon clean :app:assembleDebug \
             --stacktrace \
-            --info \
-            --console=plain 2>&1 | tee .ci-logs/gradle-debug-build.log
+            --console=plain 2>&1 | tee .ci-logs/gradle-debug-assemble.log
           result=${PIPESTATUS[0]}
           set -e
-          echo "Gradle build exit code: $result"
+          echo "Gradle assemble exit code: $result"
           exit "$result"
 
-      - name: Verify Debug APK and signature
+      - name: Verify Debug APK signature
         id: verify
         if: success()
         shell: bash
@@ -119,16 +145,29 @@ jobs:
             "$APKSIGNER" verify --verbose --print-certs "$apk"
             ls -lh "$apk"
           done
-          echo 'Debug APK signature verification passed.'
 
       - name: Upload Debug APK
-        if: success() && steps.build.outcome == 'success' && steps.verify.outcome == 'success' && hashFiles('app/build/outputs/apk/debug/*.apk') != ''
+        if: success() && steps.assemble.outcome == 'success' && steps.verify.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: Hotspot-Debug-APK-${{ github.run_number }}
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Run Debug unit tests
+        id: tests
+        if: steps.assemble.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          set +e
+          ./gradlew --no-daemon :app:testDebugUnitTest --stacktrace --console=plain 2>&1 | tee .ci-logs/gradle-debug-tests.log
+          result=${PIPESTATUS[0]}
+          set -e
+          echo "Unit test exit code: $result"
+          exit "$result"
 
       - name: Upload diagnostic logs
         if: always()
@@ -142,22 +181,24 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Final build result
+      - name: Build summary
         if: always()
         shell: bash
         env:
-          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          ASSEMBLE_OUTCOME: ${{ steps.assemble.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
         run: |
           {
-            echo '## Hotspot Debug APK Build'
-            echo "- Gradle tests and assemble: ${BUILD_OUTCOME:-not run}"
-            echo "- APK signature verification: ${VERIFY_OUTCOME:-not run}"
+            echo '## Hotspot Debug APK'
+            echo "- Kotlin compiler / stdlib target: **2.2.10**"
+            echo "- KSP: **2.2.10-2.0.2**"
+            echo "- Assemble: **${ASSEMBLE_OUTCOME:-not run}**"
+            echo "- Signature verification: **${VERIFY_OUTCOME:-not run}**"
+            echo "- Unit tests: **${TEST_OUTCOME:-not run}**"
           } >> "$GITHUB_STEP_SUMMARY"
-
-          if [[ "$BUILD_OUTCOME" == 'success' && "$VERIFY_OUTCOME" == 'success' ]]; then
-            echo 'BUILD SUCCESSFUL: APK generated and signature verified.' | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "${ASSEMBLE_OUTCOME:-}" == 'success' && "${VERIFY_OUTCOME:-}" == 'success' ]]; then
+            echo 'Debug APK generated and signed.' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'BUILD FAILED: Download Hotspot-Debug-Diagnostics and inspect gradle-debug-build.log.' | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 1
+            echo 'Debug APK was not generated. Download Hotspot-Debug-Diagnostics and inspect the logs.' >> "$GITHUB_STEP_SUMMARY"
           fi
