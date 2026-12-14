@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.hotspot"
         minSdk = 28
         targetSdk = 36
-        versionCode = 8
-        versionName = "3.5.0"
+        versionCode = 9
+        versionName = "3.5.1"
     }
 
     signingConfigs {
