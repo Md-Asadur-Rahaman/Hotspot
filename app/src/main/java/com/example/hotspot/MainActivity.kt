@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.clickable
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -46,6 +48,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
@@ -116,22 +122,28 @@ import com.example.hotspot.data.OutboxEntity
 import com.example.hotspot.data.MessageExpiryWorker
 import com.example.hotspot.data.PeerEntity
 import com.example.hotspot.media.HotspotCameraPanel
+import com.example.hotspot.media.CallVideoSurface
+import com.example.hotspot.media.InlineMediaPlayer
+import com.example.hotspot.media.isPlayableMedia
 import com.example.hotspot.media.HotspotQrScanner
 import com.example.hotspot.media.IncomingFileReceiver
 import com.example.hotspot.media.QrPairing
 import com.example.hotspot.media.VoiceNoteRecorder
 import com.example.hotspot.networking.ChatEvent
 import com.example.hotspot.networking.ChatProtocolCodec
+import com.example.hotspot.networking.CallForegroundService
 import com.example.hotspot.networking.ConnectionAlerts
 import com.example.hotspot.networking.DiscoveryService
 import com.example.hotspot.networking.LocalTcpTransport
 import com.example.hotspot.networking.NsdDiscovery
+import com.example.hotspot.networking.WebRtcCallManager
 import com.example.hotspot.security.BiometricLock
 import com.example.hotspot.security.PinVault
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.Inet4Address
@@ -275,7 +287,16 @@ class MainActivity : FragmentActivity() {
             var qr by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
             var selectedIds by remember { mutableStateOf(setOf<String>()) }
             var replyTo by remember { mutableStateOf<String?>(null) }
-            var peerTyping by remember { mutableStateOf(false) }
+            var peerTypingName by remember { mutableStateOf<String?>(null) }
+            var peerTypingAt by remember { mutableStateOf(0L) }
+            var callManager by remember { mutableStateOf<WebRtcCallManager?>(null) }
+            val callSignalChannel = remember { Channel<ChatEvent.CallSignal>(Channel.UNLIMITED) }
+            var callUiStatus by remember { mutableStateOf("Idle") }
+            var callUiVisible by remember { mutableStateOf(false) }
+            var incomingCallSignal by remember { mutableStateOf<ChatEvent.CallSignal?>(null) }
+            var pendingIncomingCall by remember { mutableStateOf<ChatEvent.CallSignal?>(null) }
+            var pendingCallSignals by remember { mutableStateOf(emptyList<ChatEvent.CallSignal>()) }
+            var pendingCallVideo by remember { mutableStateOf(false) }
             var scannerOpen by remember { mutableStateOf(false) }
             var cameraOpen by remember { mutableStateOf(false) }
             var recording by remember { mutableStateOf(false) }
@@ -283,6 +304,47 @@ class MainActivity : FragmentActivity() {
             var pinInput by remember { mutableStateOf("") }
             var pinSetup by remember { mutableStateOf(false) }
             var pinError by remember { mutableStateOf("") }
+
+            fun startCallForegroundService(video: Boolean) {
+                ContextCompat.startForegroundService(
+                    this@MainActivity,
+                    Intent(this@MainActivity, CallForegroundService::class.java)
+                        .putExtra(CallForegroundService.EXTRA_VIDEO, video)
+                )
+            }
+
+            fun stopCallForegroundService() {
+                stopService(Intent(this@MainActivity, CallForegroundService::class.java))
+            }
+
+            suspend fun ensureCallManager(): WebRtcCallManager {
+                callManager?.let { return it }
+                val created = withContext(Dispatchers.Default) {
+                    WebRtcCallManager(
+                        appContext,
+                        sendSignal = { signal ->
+                            // WebRTC callbacks arrive on native threads. A single FIFO channel
+                            // preserves SDP-before-ICE ordering while TCP writes stay serialized.
+                            val queued = callSignalChannel.trySend(signal)
+                            if (queued.isFailure) {
+                                runOnUiThread { callUiStatus = "Call signaling queue is unavailable." }
+                            }
+                        },
+                        onState = { message ->
+                            runOnUiThread {
+                                callUiStatus = message
+                                if (message == "Call ended" || message == "Call declined") {
+                                    callUiVisible = false
+                                    stopCallForegroundService()
+                                }
+                            }
+                        }
+                    )
+                }
+                callManager = created
+                return created
+            }
+
 
             val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                 if (granted) runCatching { voiceRecorder.start(); recording = true }
@@ -292,6 +354,104 @@ class MainActivity : FragmentActivity() {
             val cameraPagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> cameraOpen = granted }
             val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                 scope.launch { settingsStore.update { it.copy(notifications = granted) } }
+            }
+            val callPermissionLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) { grants ->
+                val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                val cameraGranted = !pendingCallVideo || grants[Manifest.permission.CAMERA] == true ||
+                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                val incoming = pendingIncomingCall
+                val requestedVideo = pendingCallVideo
+                if (micGranted && cameraGranted) {
+                    scope.launch {
+                        runCatching {
+                            startCallForegroundService(requestedVideo)
+                            val manager = ensureCallManager()
+                            if (incoming != null) {
+                                manager.acceptIncoming(incoming)
+                                pendingCallSignals.forEach(manager::handleRemoteSignal)
+                                pendingCallSignals = emptyList()
+                            } else manager.startOutgoingCall(requestedVideo)
+                            callUiVisible = true
+                            incomingCallSignal = null
+                        }.onFailure {
+                            callUiStatus = "Call error: ${it.message}"
+                            callUiVisible = false
+                            stopCallForegroundService()
+                        }
+                    }
+                } else {
+                    callUiStatus = "Microphone${if (pendingCallVideo) " and camera" else ""} permission is required for calls."
+                }
+                pendingIncomingCall = null
+                pendingCallVideo = false
+            }
+
+
+            fun requestCall(video: Boolean, incoming: ChatEvent.CallSignal? = null) {
+                pendingCallVideo = video
+                pendingIncomingCall = incoming
+                val required = buildList {
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        add(Manifest.permission.RECORD_AUDIO)
+                    }
+                    if (video && ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                        add(Manifest.permission.CAMERA)
+                    }
+                }
+                if (required.isEmpty()) {
+                    scope.launch {
+                        runCatching {
+                            startCallForegroundService(video)
+                            val manager = ensureCallManager()
+                            if (incoming != null) {
+                                manager.acceptIncoming(incoming)
+                                pendingCallSignals.forEach(manager::handleRemoteSignal)
+                                pendingCallSignals = emptyList()
+                            } else manager.startOutgoingCall(video)
+                            callUiVisible = true
+                            incomingCallSignal = null
+                        }.onFailure {
+                            callUiStatus = "Call error: ${it.message}"
+                            callUiVisible = false
+                            stopCallForegroundService()
+                        }
+                    }
+                } else {
+                    callPermissionLauncher.launch(required.toTypedArray())
+                }
+            }
+
+            fun receiveCallSignal(signal: ChatEvent.CallSignal) {
+                if (signal.action == "offer") {
+                    if (callManager?.isInCall == true || incomingCallSignal != null) {
+                        scope.launch {
+                            runCatching {
+                                sendEvent(
+                                    ChatEvent.CallSignal(signal.callId, "reject", signal.isVideo),
+                                    client, server, database
+                                )
+                            }
+                        }
+                        callUiStatus = "Another call is already active."
+                    } else {
+                        incomingCallSignal = signal
+                        // Retain any candidates that raced ahead of the offer on the TCP reader.
+                        pendingCallSignals = pendingCallSignals.filter { it.callId == signal.callId }
+                    }
+                    return
+                }
+                if (signal.action == "reject" || signal.action == "hangup") {
+                    if (incomingCallSignal?.callId == signal.callId) incomingCallSignal = null
+                    callManager?.handleRemoteSignal(signal)
+                    pendingCallSignals = pendingCallSignals.filterNot { it.callId == signal.callId }
+                    return
+                }
+                val manager = callManager
+                if (manager != null && manager.isInCall) manager.handleRemoteSignal(signal)
+                else pendingCallSignals = (pendingCallSignals + signal).takeLast(64)
             }
             val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
                 if (uri != null) scope.launch {
@@ -376,12 +536,15 @@ class MainActivity : FragmentActivity() {
                         onMessage = { raw ->
                             scope.launch {
                                 runCatching {
-                                    handleIncoming(raw, database, fileReceiver, client, server) { peerTyping = it }
+                                    handleIncoming(raw, database, fileReceiver, client, server, { peerTypingName = it; peerTypingAt = System.currentTimeMillis() }, ::receiveCallSignal)
                                 }.onFailure { status = "Receive error: ${it.message}" }
                             }
                         },
                         onConnection = { connected ->
                             status = if (connected) "Host connected to Client" else "Host waiting for Client"
+                            if (!connected && callManager?.isInCall == true) {
+                                callManager?.hangUp(notifyPeer = false)
+                            }
                             if (settings.notifications) ConnectionAlerts.play(this@MainActivity)
                             if (connected) scope.launch {
                                 runCatching {
@@ -422,7 +585,9 @@ class MainActivity : FragmentActivity() {
                     ip, port, displayName, deviceId, username, settings.avatar,
                     settings.avatarImagePath, database, fileReceiver,
                     { client }, { client = it }, { client = null },
-                    { status = it }, settings.notifications, scope
+                    { status = it }, settings.notifications, scope, ::receiveCallSignal,
+                    { peerTypingName = it; peerTypingAt = System.currentTimeMillis() },
+                    { if (callManager?.isInCall == true) callManager?.hangUp(notifyPeer = false) }
                 )
                 settingsStore.update { it.copy(preferredRole = "client") }
             }
@@ -431,6 +596,13 @@ class MainActivity : FragmentActivity() {
                 localAddresses = withContext(Dispatchers.IO) { localIpv4Addresses() }
                 if (qrHostAddress !in localAddresses.map { it.address }) {
                     qrHostAddress = localAddresses.firstOrNull()?.address.orEmpty()
+                }
+            }
+
+            LaunchedEffect(callSignalChannel) {
+                for (signal in callSignalChannel) {
+                    runCatching { sendEvent(signal, client, server, database) }
+                        .onFailure { callUiStatus = "Call signaling error: ${it.message}" }
                 }
             }
 
@@ -478,11 +650,33 @@ class MainActivity : FragmentActivity() {
                     database.dao().updateStatus(message.id, "seen")
                     runCatching { sendEvent(ChatEvent.Receipt(message.id, ChatEvent.Receipt.State.SEEN), client, server, database) }
                     if (message.deleteAfterRead) {
+                        val paths = database.dao().attachmentPathsForIds(listOf(message.id))
                         database.dao().deleteForMe(listOf(message.id))
+                        withContext(Dispatchers.IO) {
+                            paths.forEach { path -> runCatching { File(path).delete() } }
+                        }
                         runCatching { sendEvent(ChatEvent.Delete(listOf(message.id), true), client, server, database) }
                     }
                 }
             }
+            // While Chat is visible, remove expired messages promptly. WorkManager remains the
+            // background fallback when the app is not in the foreground.
+            LaunchedEffect(tab, messages) {
+                if (tab == 1) {
+                    while (true) {
+                        withContext(Dispatchers.IO) {
+                            val expiredFiles = database.dao().expiredAttachmentPaths()
+                            database.dao().deleteExpired()
+                            expiredFiles.forEach { path -> runCatching { File(path).delete() } }
+                        }
+                        val nextExpiry = messages.mapNotNull { it.expiresAt }.minOrNull()
+                        val waitMs = nextExpiry?.let { (it - System.currentTimeMillis()).coerceAtLeast(250L) }
+                            ?.coerceAtMost(30_000L) ?: 30_000L
+                        delay(waitMs)
+                    }
+                }
+            }
+
             LaunchedEffect(draft) {
                 delay(450)
                 if (draft != settings.chatDraft) {
@@ -491,7 +685,15 @@ class MainActivity : FragmentActivity() {
             }
             LaunchedEffect(draft, client, server) {
                 delay(350)
-                if (client != null || server != null) runCatching { sendEvent(ChatEvent.Typing(draft.isNotBlank()), client, server, database) }
+                if (client != null || server != null) runCatching { sendEvent(ChatEvent.Typing(draft.isNotBlank(), username), client, server, database) }
+            }
+            LaunchedEffect(peerTypingAt) {
+                if (peerTypingName != null && peerTypingAt > 0L) {
+                    delay(2_500)
+                    if (System.currentTimeMillis() - peerTypingAt >= 2_500L) {
+                        peerTypingName = null
+                    }
+                }
             }
             val latestDiscoveredPeer by rememberUpdatedState(discoveredPeer)
             LaunchedEffect(settings.autoReconnect, savedPeers, client, server) {
@@ -521,7 +723,9 @@ class MainActivity : FragmentActivity() {
                                 endpoint.first, endpoint.second, peer.username, deviceId,
                                 username, settings.avatar, settings.avatarImagePath,
                                 database, fileReceiver, { client }, { client = it }, { client = null },
-                                { status = it }, settings.notifications, scope
+                                { status = it }, settings.notifications, scope, ::receiveCallSignal,
+                                { peerTypingName = it; peerTypingAt = System.currentTimeMillis() },
+                                { if (callManager?.isInCall == true) callManager?.hangUp(notifyPeer = false) }
                             )
                         }.isSuccess
                         if (connected) break
@@ -532,9 +736,16 @@ class MainActivity : FragmentActivity() {
                     discovery.stopDiscovery()
                 }
             }
+            DisposableEffect(callUiVisible) {
+                if (callUiVisible) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                onDispose { window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            }
             DisposableEffect(Unit) {
                 onDispose {
-                    discovery.close(); server?.close(); client?.close(); fileReceiver.close(); voiceRecorder.cancel(); database.close()
+                    discovery.close(); server?.close(); client?.close(); fileReceiver.close(); voiceRecorder.cancel();
+                    callManager?.close(); callSignalChannel.close(); database.close()
+                    stopCallForegroundService()
                     stopService(Intent(this@MainActivity, DiscoveryService::class.java))
                 }
             }
@@ -606,13 +817,34 @@ class MainActivity : FragmentActivity() {
                                 }
                             },
                             actions = {
-                                IconButton(onClick = {
-                                    scope.launch { settingsStore.update { it.copy(darkTheme = !it.darkTheme) } }
-                                }) {
-                                    Icon(
-                                        if (settings.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                                        "Toggle theme"
-                                    )
+                                listOf(
+                                    Icons.Default.Wifi to "Connect",
+                                    Icons.Default.Chat to "Chat",
+                                    Icons.Default.Settings to "Settings"
+                                ).forEachIndexed { index, pair ->
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                                        modifier = Modifier.padding(horizontal = 2.dp).size(36.dp)
+                                    ) {
+                                        IconButton(onClick = { tab = index }) {
+                                            Icon(pair.first, pair.second, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f),
+                                    modifier = Modifier.padding(start = 3.dp, end = 4.dp).size(36.dp)
+                                ) {
+                                    IconButton(onClick = {
+                                        scope.launch { settingsStore.update { it.copy(darkTheme = !it.darkTheme) } }
+                                    }) {
+                                        Icon(
+                                            if (settings.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                            "Toggle theme", modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                             }
                         )
@@ -745,6 +977,7 @@ class MainActivity : FragmentActivity() {
                                         } else {
                                             OutlinedButton(
                                                 onClick = {
+                                                    if (callManager?.isInCall == true) callManager?.hangUp(notifyPeer = false)
                                                     server?.close()
                                                     server = null
                                                     discovery.stopPublishing()
@@ -795,6 +1028,7 @@ class MainActivity : FragmentActivity() {
                                         if (client != null) {
                                             OutlinedButton(
                                                 onClick = {
+                                                    if (callManager?.isInCall == true) callManager?.hangUp(notifyPeer = false)
                                                     client?.close()
                                                     client = null
                                                     scope.launch { settingsStore.update { it.copy(preferredRole = "manual") } }
@@ -809,7 +1043,30 @@ class MainActivity : FragmentActivity() {
 
                             // CHAT: camera is available beside the composer, not as a separate tab.
                             1 -> {
-                                Text("Messages", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                val peerProfile = savedPeers
+                                    .filterNot { it.deviceId.startsWith("pending-") }
+                                    .maxByOrNull { it.lastSeen }
+                                val peerDisplayName = peerProfile?.username?.takeIf { it.isNotBlank() } ?: peerName
+                                val ownAvatarBitmap = rememberAvatarBitmap(settings.avatarImagePath)
+                                val peerAvatarBitmap = rememberAvatarBitmap(peerProfile?.avatarImagePath)
+                                val replyMessage = replyTo?.let { id -> messages.firstOrNull { it.id == id } }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Messages", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                        Text(peerDisplayName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    IconButton(onClick = { requestCall(video = false) }, enabled = client != null || !server?.remoteHost.isNullOrBlank()) {
+                                        Icon(Icons.Default.Call, "Audio call", tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                    IconButton(onClick = { requestCall(video = true) }, enabled = client != null || !server?.remoteHost.isNullOrBlank()) {
+                                        Icon(Icons.Default.Videocam, "Video call", tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
                                 if (client == null && server == null) {
                                     Text(
                                         "প্রথমে Connect পেজ থেকে Host চালু করুন অথবা Host-এর IP দিয়ে যুক্ত হন।",
@@ -817,73 +1074,201 @@ class MainActivity : FragmentActivity() {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                if (peerTyping) Text("Peer is typing…", color = MaterialTheme.colorScheme.primary)
-                                replyTo?.let {
-                                    Text("Replying to: ${it.take(48)}")
-                                    TextButton(onClick = { replyTo = null }) { Text("Cancel reply") }
+                                peerTypingName?.let { typingName ->
+                                    Text("$typingName is typing…", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
                                 }
-                                LazyColumn(
-                                    Modifier.weight(1f).fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    items(messages, key = { it.id }) { message ->
-                                        Surface(
-                                            color = if (message.senderId == "me") MaterialTheme.colorScheme.primaryContainer
-                                            else MaterialTheme.colorScheme.secondaryContainer,
-                                            shape = RoundedCornerShape(14.dp),
-                                            modifier = Modifier.fillMaxWidth().pointerInput(message.id) {
-                                                var dragTotal = 0f
-                                                detectHorizontalDragGestures(
-                                                    onHorizontalDrag = { change, amount -> dragTotal += amount; change.consume() },
-                                                    onDragEnd = { if (kotlin.math.abs(dragTotal) > 60f) replyTo = message.id; dragTotal = 0f },
-                                                    onDragCancel = { dragTotal = 0f }
-                                                )
-                                            }
-                                        ) {
-                                            Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Column(Modifier.weight(1f)) {
-                                                    Text(
-                                                        message.body,
-                                                        Modifier.combinedClickable(
-                                                            onClick = { replyTo = message.id },
-                                                            onLongClick = { selectedIds = selectedIds + message.id }
-                                                        )
-                                                    )
-                                                    message.replyTo?.let { Text("↳ Reply to ${it.take(12)}", style = MaterialTheme.typography.labelSmall) }
-                                                    message.reaction?.let { Text(it) }
-                                                    message.attachmentPath?.let { path ->
-                                                        TextButton(onClick = { openAttachment(File(path)) }) { Text("Open attachment") }
-                                                    }
+                                if (callUiVisible) {
+                                    Card(shape = RoundedCornerShape(18.dp)) {
+                                        Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(callUiStatus, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                            if (callManager?.isVideoCall == true) {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    CallVideoSurface(callManager!!, local = false, modifier = Modifier.weight(1f).height(180.dp))
+                                                    CallVideoSurface(callManager!!, local = true, modifier = Modifier.weight(1f).height(180.dp))
                                                 }
-                                                TextButton(onClick = {
-                                                    scope.launch {
-                                                        val emoji = if (message.reaction == "❤️") "😂" else "❤️"
-                                                        database.dao().setReaction(message.id, emoji)
-                                                        runCatching { sendEvent(ChatEvent.Reaction(message.id, emoji), client, server, database) }
-                                                    }
-                                                }) { Text("☺") }
-                                                Checkbox(
-                                                    selectedIds.contains(message.id),
-                                                    { checked -> selectedIds = if (checked) selectedIds + message.id else selectedIds - message.id }
-                                                )
-                                                Text(message.status, style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    callManager?.hangUp()
+                                                    callUiVisible = false
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Icon(Icons.Default.CallEnd, null)
+                                                Spacer(Modifier.size(8.dp))
+                                                Text("End call")
                                             }
                                         }
                                     }
                                 }
                                 if (selectedIds.isNotEmpty()) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(onClick = {
-                                            scope.launch { database.dao().deleteForMe(selectedIds.toList()); selectedIds = emptySet() }
-                                        }) { Text("Delete for me") }
-                                        OutlinedButton(onClick = {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("${selectedIds.size} selected", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                                        TextButton(onClick = { selectedIds = emptySet() }) { Text("Cancel") }
+                                        IconButton(onClick = {
                                             scope.launch {
                                                 val ids = selectedIds.toList()
+                                                val paths = database.dao().attachmentPathsForIds(ids)
+                                                database.dao().deleteForMe(ids)
+                                                withContext(Dispatchers.IO) { paths.forEach { path -> runCatching { File(path).delete() } } }
+                                                selectedIds = emptySet()
+                                            }
+                                        }) { Icon(Icons.Default.Delete, "Delete for me") }
+                                        IconButton(onClick = {
+                                            scope.launch {
+                                                val ids = selectedIds.toList()
+                                                val paths = database.dao().attachmentPathsForIds(ids)
                                                 database.dao().markDeletedForEveryone(ids)
+                                                withContext(Dispatchers.IO) { paths.forEach { path -> runCatching { File(path).delete() } } }
                                                 runCatching { sendEvent(ChatEvent.Delete(ids, true), client, server, database) }
                                                 selectedIds = emptySet()
                                             }
-                                        }) { Text("Delete for everyone") }
+                                        }) { Icon(Icons.Default.Delete, "Delete for everyone", tint = MaterialTheme.colorScheme.error) }
+                                    }
+                                }
+                                LazyColumn(
+                                    Modifier.weight(1f).fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    items(messages, key = { it.id }) { message ->
+                                        val mine = message.senderId == "me"
+                                        val avatarBitmap = if (mine) ownAvatarBitmap else peerAvatarBitmap
+                                        val avatarText = if (mine) settings.avatar else peerDisplayName.take(1).uppercase()
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().pointerInput(message.id) {
+                                                var dragTotal = 0f
+                                                detectHorizontalDragGestures(
+                                                    onHorizontalDrag = { change, amount -> dragTotal += amount; change.consume() },
+                                                    onDragEnd = {
+                                                        if (kotlin.math.abs(dragTotal) > 52f) replyTo = message.id
+                                                        dragTotal = 0f
+                                                    },
+                                                    onDragCancel = { dragTotal = 0f }
+                                                )
+                                            },
+                                            horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start,
+                                            verticalAlignment = Alignment.Bottom
+                                        ) {
+                                            if (!mine) {
+                                                MessageAvatar(avatarBitmap, avatarText, Modifier.padding(end = 6.dp))
+                                            }
+                                            Surface(
+                                                color = if (mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                                shape = RoundedCornerShape(
+                                                    topStart = 17.dp, topEnd = 17.dp,
+                                                    bottomEnd = if (mine) 5.dp else 17.dp,
+                                                    bottomStart = if (mine) 17.dp else 5.dp
+                                                ),
+                                                modifier = Modifier.widthIn(max = 310.dp).animateContentSize().combinedClickable(
+                                                    onClick = {
+                                                        if (selectedIds.isNotEmpty()) {
+                                                            selectedIds = if (message.id in selectedIds) selectedIds - message.id else selectedIds + message.id
+                                                        }
+                                                    },
+                                                    onLongClick = {
+                                                        selectedIds = if (message.id in selectedIds) selectedIds - message.id else selectedIds + message.id
+                                                    }
+                                                )
+                                            ) {
+                                                Column(Modifier.padding(horizontal = 11.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    if (message.replyTo != null) {
+                                                        val original = messages.firstOrNull { it.id == message.replyTo }
+                                                        Surface(
+                                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f),
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                                                Text(
+                                                                    if (original?.senderId == "me") username else peerDisplayName,
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = MaterialTheme.colorScheme.primary,
+                                                                    fontWeight = FontWeight.SemiBold
+                                                                )
+                                                                Text(
+                                                                    original?.body ?: "Original message",
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    maxLines = 2
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    Text(message.body, style = MaterialTheme.typography.bodyMedium)
+                                                    message.attachmentPath?.let { path ->
+                                                        val mediaFile = File(path)
+                                                        if (mediaFile.exists() && isPlayableMedia(mediaFile)) {
+                                                            InlineMediaPlayer(mediaFile)
+                                                        } else {
+                                                            TextButton(onClick = { openAttachment(mediaFile) }) { Text("Open attachment") }
+                                                        }
+                                                    }
+                                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                        message.reaction?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+                                                        Spacer(Modifier.weight(1f))
+                                                        Text(
+                                                            when (message.status) {
+                                                                "received" -> "Received"
+                                                                "delivered" -> "Delivered"
+                                                                "sent" -> "Sent"
+                                                                else -> ""
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                        if (mine && message.status == "seen") {
+                                                            Icon(
+                                                                Icons.Default.Visibility,
+                                                                contentDescription = "Seen",
+                                                                modifier = Modifier.size(13.dp),
+                                                                tint = MaterialTheme.colorScheme.primary
+                                                            )
+                                                        }
+                                                        IconButton(
+                                                            onClick = {
+                                                                scope.launch {
+                                                                    val emoji = if (message.reaction == "❤️") "😂" else "❤️"
+                                                                    database.dao().setReaction(message.id, emoji)
+                                                                    runCatching { sendEvent(ChatEvent.Reaction(message.id, emoji), client, server, database) }
+                                                                }
+                                                            },
+                                                            modifier = Modifier.size(24.dp)
+                                                        ) { Text("☺", style = MaterialTheme.typography.labelSmall) }
+                                                    }
+                                                }
+                                            }
+                                            if (mine) {
+                                                MessageAvatar(avatarBitmap, avatarText, Modifier.padding(start = 6.dp))
+                                            }
+                                            if (selectedIds.isNotEmpty()) {
+                                                Checkbox(
+                                                    checked = message.id in selectedIds,
+                                                    onCheckedChange = { checked ->
+                                                        selectedIds = if (checked) selectedIds + message.id else selectedIds - message.id
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                replyMessage?.let { replying ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    if (replying.senderId == "me") "Replying to you" else "Replying to $peerDisplayName",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Text(replying.body, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                                            }
+                                            IconButton(onClick = { replyTo = null }, modifier = Modifier.size(32.dp)) {
+                                                Icon(Icons.Default.CallEnd, "Cancel reply", modifier = Modifier.size(16.dp))
+                                            }
+                                        }
                                     }
                                 }
                                 if (cameraOpen) {
@@ -922,20 +1307,18 @@ class MainActivity : FragmentActivity() {
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
-                                    IconButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
-                                        Icon(Icons.Default.AttachFile, "Attach file")
+                                    IconButton(onClick = { filePicker.launch(arrayOf("*/*")) }, modifier = Modifier.size(38.dp)) {
+                                        Icon(Icons.Default.AttachFile, "Attach file", modifier = Modifier.size(19.dp))
                                     }
                                     IconButton(onClick = {
-                                        if (cameraOpen) {
-                                            cameraOpen = false
-                                        } else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                            cameraOpen = true
-                                        } else {
-                                            cameraPagePermission.launch(Manifest.permission.CAMERA)
-                                        }
-                                    }) { Icon(Icons.Default.CameraAlt, "Camera") }
+                                        if (cameraOpen) cameraOpen = false
+                                        else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) cameraOpen = true
+                                        else cameraPagePermission.launch(Manifest.permission.CAMERA)
+                                    }, modifier = Modifier.size(38.dp)) {
+                                        Icon(Icons.Default.CameraAlt, "Camera", modifier = Modifier.size(19.dp))
+                                    }
                                     IconButton(onClick = {
                                         if (recording) {
                                             val voice = voiceRecorder.stop()
@@ -961,39 +1344,45 @@ class MainActivity : FragmentActivity() {
                                         } else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                                             runCatching { voiceRecorder.start(); recording = true }
                                                 .onFailure { status = "Recording error: ${it.message}" }
-                                        } else {
-                                            audioPermission.launch(Manifest.permission.RECORD_AUDIO)
-                                        }
-                                    }) { Icon(if (recording) Icons.Default.Stop else Icons.Default.Mic, "Voice note") }
+                                        } else audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+                                    }, modifier = Modifier.size(38.dp)) {
+                                        Icon(if (recording) Icons.Default.Stop else Icons.Default.Mic, "Voice note", modifier = Modifier.size(19.dp))
+                                    }
                                     OutlinedTextField(
-                                        draft,
-                                        { draft = it.take(20_000) },
-                                        Modifier.weight(1f),
+                                        value = draft,
+                                        onValueChange = { draft = it.take(20_000) },
+                                        modifier = Modifier.weight(1f),
                                         placeholder = { Text("Write a message") },
                                         maxLines = 3
                                     )
-                                    FilledIconButton(onClick = {
-                                        val value = draft.trim()
-                                        if (value.isNotEmpty()) scope.launch {
-                                            runCatching {
-                                                val ttl = settings.autoDeleteSeconds
-                                                val deleteAfterRead = ttl == -1
-                                                val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
-                                                val id = UUID.randomUUID().toString()
-                                                sendEvent(ChatEvent.Text(id, value, replyTo, expiresAt, deleteAfterRead), client, server, database)
-                                                val item = MessageEntity(
-                                                    id, "local-peer", "me", value,
-                                                    expiresAt = expiresAt, replyTo = replyTo,
-                                                    deleteAfterRead = deleteAfterRead
-                                                )
-                                                database.dao().saveMessage(item)
-                                                scheduleExpiry(id, expiresAt)
-                                                draft = ""
-                                                replyTo = null
-                                            }.onFailure { status = "Send error: ${it.message}" }
-                                        }
-                                    }) { Icon(Icons.Default.Send, "Send") }
+                                    FilledIconButton(
+                                        onClick = {
+                                            val value = draft.trim()
+                                            if (value.isNotEmpty()) scope.launch {
+                                                runCatching {
+                                                    val ttl = settings.autoDeleteSeconds
+                                                    val deleteAfterRead = ttl == -1
+                                                    val expiresAt = if (ttl > 0) System.currentTimeMillis() + ttl * 1000L else null
+                                                    val id = UUID.randomUUID().toString()
+                                                    sendEvent(ChatEvent.Text(id, value, replyTo, expiresAt, deleteAfterRead), client, server, database)
+                                                    database.dao().saveMessage(
+                                                        MessageEntity(
+                                                            id, "local-peer", "me", value,
+                                                            expiresAt = expiresAt, replyTo = replyTo,
+                                                            deleteAfterRead = deleteAfterRead
+                                                        )
+                                                    )
+                                                    scheduleExpiry(id, expiresAt)
+                                                    draft = ""
+                                                    replyTo = null
+                                                }.onFailure { status = "Send error: ${it.message}" }
+                                            }
+                                        },
+                                        enabled = draft.isNotBlank(),
+                                        modifier = Modifier.size(42.dp)
+                                    ) { Icon(Icons.Default.Send, "Send", modifier = Modifier.size(19.dp)) }
                                 }
+
                             }
 
                             // SETTINGS: profile, discovery, QR pairing, preferences and privacy live here.
@@ -1281,6 +1670,28 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
+                incomingCallSignal?.let { incoming ->
+                    AlertDialog(
+                        onDismissRequest = {
+                            incomingCallSignal = null
+                            pendingCallSignals = emptyList()
+                            scope.launch { runCatching { sendEvent(ChatEvent.CallSignal(incoming.callId, "reject", incoming.isVideo), client, server, database) } }
+                        },
+                        title = { Text(if (incoming.isVideo) "Incoming video call" else "Incoming audio call") },
+                        text = { Text("${peerName.ifBlank { "Peer" }} is calling you over the local hotspot.") },
+                        confirmButton = {
+                            TextButton(onClick = { requestCall(incoming.isVideo, incoming) }) { Text("Accept") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                incomingCallSignal = null
+                                pendingCallSignals = emptyList()
+                                scope.launch { runCatching { sendEvent(ChatEvent.CallSignal(incoming.callId, "reject", incoming.isVideo), client, server, database) } }
+                            }) { Text("Decline") }
+                        }
+                    )
+                }
+
                 if (pinDialog) AlertDialog(
                     onDismissRequest = { pinDialog = false },
                     title = { Text(if (pinSetup) "Set a PIN" else "Enter PIN") },
@@ -1337,9 +1748,9 @@ class MainActivity : FragmentActivity() {
             event.messageIds.distinct().chunked(100).map { ids -> ChatProtocolCodec.encode(ChatEvent.Delete(ids, event.everyone)) }
         } else listOf(ChatProtocolCodec.encode(event))
         // Typing is ephemeral; durable events are kept locally until a peer reconnects.
-        if (event is ChatEvent.Typing) {
+        if (event is ChatEvent.Typing || event is ChatEvent.CallSignal) {
             val frame = frames.single()
-            client?.send(frame) ?: server?.send(frame)
+            client?.send(frame) ?: server?.send(frame) ?: error("Peer is offline")
             return
         }
         frames.forEach { frame ->
@@ -1383,11 +1794,23 @@ class MainActivity : FragmentActivity() {
     private suspend fun connectToPeer(
         host: String, port: Int, peerName: String, deviceId: String, localUsername: String, avatar: String, avatarImagePath: String?, db: HotspotDatabase,
         receiver: IncomingFileReceiver, current: () -> LocalTcpTransport.Client?, setClient: (LocalTcpTransport.Client) -> Unit,
-        clearClient: () -> Unit, setStatus: (String) -> Unit, notifications: Boolean, scope: kotlinx.coroutines.CoroutineScope
+        clearClient: () -> Unit, setStatus: (String) -> Unit, notifications: Boolean,
+        scope: kotlinx.coroutines.CoroutineScope,
+        onCallSignal: (ChatEvent.CallSignal) -> Unit,
+        onTyping: (String?) -> Unit,
+        onDisconnected: () -> Unit = {}
     ) {
         val connected = LocalTcpTransport.connect(host, port,
-            onMessage = { raw -> scope.launch { runCatching { handleIncoming(raw, db, receiver, current(), null, {}) }.onFailure { setStatus("Receive error: ${it.message}") } } },
-            onConnection = { online -> if (online) setStatus("Connected · $peerName") else { clearClient(); setStatus("Disconnected") }; if (notifications) ConnectionAlerts.play(this@MainActivity) })
+            onMessage = { raw -> scope.launch { runCatching { handleIncoming(raw, db, receiver, current(), null, onTyping, onCallSignal) }.onFailure { setStatus("Receive error: ${it.message}") } } },
+            onConnection = { online ->
+                if (online) setStatus("Connected · $peerName")
+                else {
+                    clearClient()
+                    setStatus("Disconnected")
+                    onDisconnected()
+                }
+                if (notifications) ConnectionAlerts.play(this@MainActivity)
+            })
         current()?.close(); setClient(connected)
         db.dao().savePeer(PeerEntity("pending-$host:$port", peerName, host, "", System.currentTimeMillis(), port))
         runCatching { sendEvent(createProfileEvent(deviceId, localUsername, avatar, avatarImagePath), connected, null, db) }
@@ -1397,7 +1820,9 @@ class MainActivity : FragmentActivity() {
 
     private suspend fun handleIncoming(
         raw: String, db: HotspotDatabase, receiver: IncomingFileReceiver,
-        client: LocalTcpTransport.Client?, server: LocalTcpTransport.Server?, typing: (Boolean) -> Unit
+        client: LocalTcpTransport.Client?, server: LocalTcpTransport.Server?,
+        typing: (String?) -> Unit,
+        callSignal: (ChatEvent.CallSignal) -> Unit = {}
     ) {
         val event = ChatProtocolCodec.decode(raw) ?: return
         when (event) {
@@ -1412,13 +1837,22 @@ class MainActivity : FragmentActivity() {
                 }
                 sendEvent(ChatEvent.Receipt(event.id, ChatEvent.Receipt.State.DELIVERED), client, server, db)
             }
-            is ChatEvent.Typing -> typing(event.active)
+            is ChatEvent.Typing -> typing(event.username.takeIf { event.active })
+            is ChatEvent.CallSignal -> callSignal(event)
             is ChatEvent.Receipt -> {
                 db.dao().updateStatus(event.messageId, event.state.name.lowercase())
                 db.dao().removeOutbox(event.messageId)
             }
             is ChatEvent.Reaction -> db.dao().setReaction(event.messageId, event.emoji)
-            is ChatEvent.Delete -> { if (event.everyone) db.dao().markDeletedForEveryone(event.messageIds) }
+            is ChatEvent.Delete -> {
+                if (event.everyone) {
+                    val paths = db.dao().attachmentPathsForIds(event.messageIds)
+                    db.dao().markDeletedForEveryone(event.messageIds)
+                    withContext(Dispatchers.IO) {
+                        paths.forEach { path -> runCatching { File(path).delete() } }
+                    }
+                }
+            }
             is ChatEvent.Profile -> {
                 // Preserve the saved endpoint when a profile update arrives; never replace a
                 // working peer address with blank values. On a client, the connected host
@@ -1571,6 +2005,32 @@ class MainActivity : FragmentActivity() {
         val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, contentResolver.getType(uri) ?: "*/*")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         runCatching { startActivity(intent) }
+    }
+}
+
+@Composable
+private fun MessageAvatar(
+    bitmap: android.graphics.Bitmap?,
+    fallback: String,
+    modifier: Modifier = Modifier
+) {
+    if (bitmap != null) {
+        Image(
+            bitmap.asImageBitmap(),
+            contentDescription = "Profile avatar",
+            contentScale = ContentScale.Crop,
+            modifier = modifier.size(34.dp).clip(CircleShape)
+        )
+    } else {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.tertiaryContainer,
+            modifier = modifier.size(34.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(fallback.take(2), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+            }
+        }
     }
 }
 
