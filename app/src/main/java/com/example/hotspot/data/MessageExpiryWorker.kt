@@ -1,10 +1,12 @@
 package com.example.hotspot.data
 
 import android.content.Context
+import java.io.File
 import androidx.room.Room
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 
 /** Removes messages whose local expiry timestamp has elapsed. */
 class MessageExpiryWorker(
@@ -33,7 +35,11 @@ class MessageExpiryWorker(
         }
 
         return try {
+            val expiredFiles = db.dao().expiredAttachmentPaths()
             db.dao().deleteExpired()
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                expiredFiles.forEach { path -> runCatching { File(path).delete() } }
+            }
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled
