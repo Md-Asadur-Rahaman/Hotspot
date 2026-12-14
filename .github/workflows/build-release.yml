@@ -1,0 +1,155 @@
+name: Build Hotspot Signed Release APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hotspot-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-apk:
+    name: Verify Keystore and Build Signed Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Verify project and Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-logs
+          test -f ./gradlew || { echo 'ERROR: gradlew is missing'; exit 1; }
+          test -f app/build.gradle.kts || { echo 'ERROR: app/build.gradle.kts is missing'; exit 1; }
+          chmod +x ./gradlew
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          test -d "$SDK" || { echo "ERROR: Android SDK not found: $SDK"; exit 1; }
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Install Android SDK 36 components
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$ANDROID_HOME"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager -print 2>/dev/null | sort -V | tail -n 1 || true)"
+          test -n "$SDKMANAGER" || { echo 'ERROR: sdkmanager not found'; exit 1; }
+          yes | bash "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null || true
+          bash "$SDKMANAGER" --sdk_root="$SDK" \
+            'platform-tools' \
+            'platforms;android-36' \
+            'build-tools;36.0.0'
+
+      - name: Check signing secrets
+        shell: bash
+        env:
+          STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$STORE_B64" || { echo 'ERROR: KEYSTORE_BASE64 is missing'; exit 1; }
+          test -n "$STORE_PASS" || { echo 'ERROR: KEYSTORE_PASSWORD is missing'; exit 1; }
+          test -n "$KEY_ALIAS" || { echo 'ERROR: KEY_ALIAS is missing'; exit 1; }
+          test -n "$KEY_PASS" || { echo 'ERROR: KEY_PASSWORD is missing'; exit 1; }
+          echo 'All signing secrets are present.'
+
+      - name: Restore and verify release Keystore
+        shell: bash
+        env:
+          STORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE="$GITHUB_WORKSPACE/app/release-key.jks"
+          CSR="$RUNNER_TEMP/hotspot-release-validation.csr"
+          mkdir -p "$GITHUB_WORKSPACE/app"
+          printf '%s' "$STORE_B64" | base64 --decode > "$KEYSTORE"
+          test -s "$KEYSTORE" || { echo 'ERROR: Keystore file is empty'; exit 1; }
+
+          KEYSTORE_INFO="$(LC_ALL=C keytool -list -v -keystore "$KEYSTORE" -storepass "$STORE_PASS")"
+          STORE_TYPE="$(printf '%s\n' "$KEYSTORE_INFO" | awk -F': *' '/^Keystore type:/ { print $2; exit }' | tr -d '\r' | tr '[:lower:]' '[:upper:]')"
+          test "$STORE_TYPE" = 'JKS' -o "$STORE_TYPE" = 'PKCS12' || {
+            echo "ERROR: Unsupported Keystore type: ${STORE_TYPE:-unknown}"; exit 1;
+          }
+
+          if [[ "$STORE_TYPE" == 'PKCS12' && "$KEY_PASS" != "$STORE_PASS" ]]; then
+            echo 'ERROR: For this PKCS12 keystore, KEY_PASSWORD must match KEYSTORE_PASSWORD. Run the Generate Hotspot Release Keystore workflow to synchronize the secret, or restore the correct private-key password.'
+            exit 1
+          fi
+
+          keytool -list -keystore "$KEYSTORE" -storetype "$STORE_TYPE" \
+            -storepass "$STORE_PASS" -alias "$KEY_ALIAS" >/dev/null
+          keytool -certreq -keystore "$KEYSTORE" -storetype "$STORE_TYPE" \
+            -storepass "$STORE_PASS" -alias "$KEY_ALIAS" \
+            -keypass "$KEY_PASS" -file "$CSR"
+          test -s "$CSR" || { echo 'ERROR: Private-key verification failed'; exit 1; }
+
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_TYPE=$STORE_TYPE" >> "$GITHUB_ENV"
+          echo "Keystore and private key verified (type: $STORE_TYPE)."
+
+      - name: Build Release APK
+        id: build
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -s "$ANDROID_KEYSTORE_PATH"
+          ./gradlew --no-daemon clean :app:testReleaseUnitTest :app:assembleRelease \
+            --stacktrace --console=plain 2>&1 | tee .ci-logs/gradle-release-build.log
+
+      - name: Verify signed Release APK
+        id: verify
+        if: steps.build.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR='app/build/outputs/apk/release'
+          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
+          test "${#APKS[@]}" -gt 0 || { echo 'ERROR: No Release APK was generated'; exit 1; }
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$APKSIGNER" || { echo 'ERROR: apksigner is missing'; exit 1; }
+          for apk in "${APKS[@]}"; do
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+            ls -lh "$apk"
+          done
+
+      - name: Upload signed Release APK
+        if: steps.verify.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hotspot-Signed-Release-APK-${{ github.run_number }}
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload release diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hotspot-Release-Diagnostics-${{ github.run_number }}
+          path: |
+            .ci-logs/*.log
+            app/build/reports/tests/testReleaseUnitTest/**
+          if-no-files-found: warn
+          retention-days: 14
