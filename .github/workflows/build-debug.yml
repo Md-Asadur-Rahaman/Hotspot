@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   debug:
-    name: Test and Build Debug APK
+    name: Diagnose, Test and Build Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -35,25 +35,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f ./gradlew
-          test -f gradle/wrapper/gradle-wrapper.properties
-          test -f settings.gradle.kts -o -f settings.gradle
-          test -f app/build.gradle.kts -o -f app/build.gradle
+          test -f ./gradlew || { echo "ERROR: gradlew is missing"; exit 1; }
+          test -f gradle/wrapper/gradle-wrapper.properties || { echo "ERROR: Gradle wrapper properties are missing"; exit 1; }
+          test -f settings.gradle.kts -o -f settings.gradle || { echo "ERROR: settings.gradle(.kts) is missing"; exit 1; }
+          test -f app/build.gradle.kts -o -f app/build.gradle || { echo "ERROR: app Gradle file is missing"; exit 1; }
           chmod +x ./gradlew
 
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          test -d "$SDK" || { echo "Android SDK not found: $SDK"; exit 1; }
+          test -d "$SDK" || { echo "ERROR: Android SDK not found: $SDK"; exit 1; }
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "Android SDK: $SDK"
+          mkdir -p .ci-logs
+          echo "Repository and SDK paths verified."
 
-      - name: Install Android SDK components
+      - name: Install Android SDK 36 components
         shell: bash
         run: |
           set -euo pipefail
           SDK="$ANDROID_HOME"
           SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager -print 2>/dev/null | sort -V | tail -n 1 || true)"
-          test -n "$SDKMANAGER" || { echo "sdkmanager was not found"; exit 1; }
+          test -n "$SDKMANAGER" || { echo "ERROR: sdkmanager not found under $SDK/cmdline-tools"; exit 1; }
 
           yes | bash "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null || true
           bash "$SDKMANAGER" --sdk_root="$SDK" \
@@ -63,48 +64,87 @@ jobs:
 
           test -d "$SDK/platforms/android-36"
           test -d "$SDK/build-tools/36.0.0"
+          echo "Android SDK 36 is ready."
 
-      - name: Show toolchain versions
+      - name: Show toolchain and dependency configuration
         shell: bash
         run: |
           set -euo pipefail
-          java -version
-          ./gradlew --version --no-daemon
+          java -version 2>&1 | tee .ci-logs/java-version.log
+          ./gradlew --version --no-daemon --console=plain 2>&1 | tee .ci-logs/gradle-version.log
+          grep -nE 'media3|webrtc-sdk|room-compiler|compose-bom' app/build.gradle.kts \
+            | tee .ci-logs/key-dependencies.log || true
 
-      - name: Run unit tests and build Debug APK
-        id: build
+      # Keep each Gradle phase separate so the first real failure is obvious.
+      - name: Compile Debug Kotlin
+        id: compile
+        continue-on-error: true
         shell: bash
         run: |
-          set -euo pipefail
-          ./gradlew clean testDebugUnitTest assembleDebug --no-daemon --stacktrace
+          set -uo pipefail
+          ./gradlew :app:compileDebugKotlin --no-daemon --stacktrace --console=plain \
+            2>&1 | tee .ci-logs/compile-debug-kotlin.log
+          result=${PIPESTATUS[0]}
+          echo "exit_code=$result" >> "$GITHUB_OUTPUT"
+          exit 0
 
-      - name: Run Android lint
-        id: lint
+      - name: Compile Debug Unit Tests
+        id: tests
+        if: steps.compile.outputs.exit_code == '0'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace --console=plain \
+            2>&1 | tee .ci-logs/test-debug-unit-test.log
+          result=${PIPESTATUS[0]}
+          echo "exit_code=$result" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Assemble Debug APK
+        id: assemble
+        if: steps.compile.outputs.exit_code == '0' && steps.tests.outputs.exit_code == '0'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain \
+            2>&1 | tee .ci-logs/assemble-debug.log
+          result=${PIPESTATUS[0]}
+          echo "exit_code=$result" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Verify Debug APK signature
+        id: verify
+        if: steps.assemble.outputs.exit_code == '0'
         continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew lintDebug --no-daemon --stacktrace
+          APK_DIR="app/build/outputs/apk/debug"
+          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
+          test "${#APKS[@]}" -gt 0 || { echo "ERROR: Debug APK was not generated"; exit 1; }
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$APKSIGNER" || { echo "ERROR: apksigner not found"; exit 1; }
+          for apk in "${APKS[@]}"; do
+            echo "Verifying $apk"
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+            ls -lh "$apk"
+          done
+          echo "APK signature verification passed."
 
-      - name: Verify Debug APK signature
-        id: verify
+      - name: Run Android lint report
+        if: steps.compile.outputs.exit_code == '0'
+        continue-on-error: true
         shell: bash
         run: |
-          set -euo pipefail
-          APK_DIR="app/build/outputs/apk/debug"
-          test -d "$APK_DIR" || { echo "Debug APK directory was not created"; exit 1; }
-          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
-          test "${#APKS[@]}" -gt 0 || { echo "No Debug APK was generated"; exit 1; }
-          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          test -x "$APKSIGNER" || { echo "apksigner not found"; exit 1; }
-          for APK in "${APKS[@]}"; do
-            echo "Verifying $APK"
-            "$APKSIGNER" verify --verbose --print-certs "$APK"
-            ls -lh "$APK"
-          done
+          set -uo pipefail
+          ./gradlew :app:lintDebug --no-daemon --stacktrace --console=plain \
+            2>&1 | tee .ci-logs/lint-debug.log
+          exit 0
 
       - name: Upload Debug APK
-        if: always() && steps.verify.outcome == 'success'
+        if: steps.verify.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: Hotspot-Debug-APK-${{ github.run_number }}
@@ -112,18 +152,38 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Build summary
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hotspot-Debug-Build-Logs-${{ github.run_number }}
+          path: |
+            .ci-logs/*.log
+            app/build/reports/tests/testDebugUnitTest/**
+            app/build/reports/lint-results-debug.html
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Final build result
         if: always()
         shell: bash
         env:
-          BUILD_RESULT: ${{ steps.build.outcome }}
-          LINT_RESULT: ${{ steps.lint.outcome }}
+          COMPILE_RESULT: ${{ steps.compile.outputs.exit_code }}
+          TEST_RESULT: ${{ steps.tests.outputs.exit_code }}
+          ASSEMBLE_RESULT: ${{ steps.assemble.outputs.exit_code }}
           VERIFY_RESULT: ${{ steps.verify.outcome }}
         run: |
           {
-            echo "## Hotspot Debug APK"
-            echo "- Tests and APK build: **${BUILD_RESULT:-not run}**"
-            echo "- Android lint: **${LINT_RESULT:-not run}**"
-            echo "- APK signature: **${VERIFY_RESULT:-not run}**"
-            echo "- Artifact: **Hotspot-Debug-APK-${GITHUB_RUN_NUMBER}**"
+            echo "## Hotspot Debug Build Diagnostics"
+            echo "- Kotlin compile exit code: ${COMPILE_RESULT:-not run}"
+            echo "- Unit test exit code: ${TEST_RESULT:-not run}"
+            echo "- APK assemble exit code: ${ASSEMBLE_RESULT:-not run}"
+            echo "- APK signature verification: ${VERIFY_RESULT:-not run}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${COMPILE_RESULT:-}" != "0" || "${TEST_RESULT:-}" != "0" || "${ASSEMBLE_RESULT:-}" != "0" || "${VERIFY_RESULT:-}" != "success" ]]; then
+            echo "BUILD FAILED: Open the diagnostic artifact and inspect the first failing log."
+            exit 1
+          fi
+
+          echo "BUILD SUCCESSFUL: Debug APK generated and verified."
