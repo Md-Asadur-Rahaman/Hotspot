@@ -11,14 +11,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: hotspot-debug-apk-${{ github.ref }}
+  group: hotspot-debug-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  debug-apk:
+  debug:
     name: Test and Build Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -31,19 +31,18 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Verify project and Android SDK
+      - name: Verify Android project and SDK
         shell: bash
         run: |
           set -euo pipefail
-
-          test -f ./gradlew || { echo "ERROR: gradlew is missing."; exit 1; }
-          test -f gradle/wrapper/gradle-wrapper.properties || { echo "ERROR: Gradle wrapper properties are missing."; exit 1; }
-          test -f settings.gradle.kts -o -f settings.gradle || { echo "ERROR: Gradle settings file is missing."; exit 1; }
-          test -f app/build.gradle.kts -o -f app/build.gradle || { echo "ERROR: App Gradle file is missing."; exit 1; }
-
+          test -f ./gradlew
+          test -f gradle/wrapper/gradle-wrapper.properties
+          test -f settings.gradle.kts -o -f settings.gradle
+          test -f app/build.gradle.kts -o -f app/build.gradle
           chmod +x ./gradlew
+
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          test -d "$SDK" || { echo "ERROR: Android SDK not found: $SDK"; exit 1; }
+          test -d "$SDK" || { echo "Android SDK not found: $SDK"; exit 1; }
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "Android SDK: $SDK"
@@ -52,13 +51,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           SDK="$ANDROID_HOME"
           SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager -print 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -z "$SDKMANAGER" ]]; then
-            echo "ERROR: sdkmanager not found under $SDK/cmdline-tools."
-            exit 1
-          fi
+          test -n "$SDKMANAGER" || { echo "sdkmanager was not found"; exit 1; }
 
           yes | bash "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null || true
           bash "$SDKMANAGER" --sdk_root="$SDK" \
@@ -68,7 +63,13 @@ jobs:
 
           test -d "$SDK/platforms/android-36"
           test -d "$SDK/build-tools/36.0.0"
-          echo "Android SDK components are ready."
+
+      - name: Show toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          ./gradlew --version --no-daemon
 
       - name: Run unit tests and build Debug APK
         id: build
@@ -90,26 +91,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           APK_DIR="app/build/outputs/apk/debug"
-          test -d "$APK_DIR" || { echo "ERROR: Debug APK output directory not found."; exit 1; }
-
+          test -d "$APK_DIR" || { echo "Debug APK directory was not created"; exit 1; }
           mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
-          if [[ ${#APKS[@]} -eq 0 ]]; then
-            echo "ERROR: No Debug APK was generated."
-            exit 1
-          fi
-
+          test "${#APKS[@]}" -gt 0 || { echo "No Debug APK was generated"; exit 1; }
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          test -x "$APKSIGNER" || { echo "ERROR: apksigner not found: $APKSIGNER"; exit 1; }
-
+          test -x "$APKSIGNER" || { echo "apksigner not found"; exit 1; }
           for APK in "${APKS[@]}"; do
-            echo "Checking $APK"
+            echo "Verifying $APK"
+            "$APKSIGNER" verify --verbose --print-certs "$APK"
             ls -lh "$APK"
-            "$APKSIGNER" verify --verbose "$APK"
           done
-
-          echo "Debug APK signature verification passed."
 
       - name: Upload Debug APK
         if: always() && steps.verify.outcome == 'success'
@@ -130,7 +122,8 @@ jobs:
         run: |
           {
             echo "## Hotspot Debug APK"
-            echo "- Build and unit tests: **${BUILD_RESULT:-not run}**"
+            echo "- Tests and APK build: **${BUILD_RESULT:-not run}**"
             echo "- Android lint: **${LINT_RESULT:-not run}**"
-            echo "- APK signature verification: **${VERIFY_RESULT:-not run}**"
+            echo "- APK signature: **${VERIFY_RESULT:-not run}**"
+            echo "- Artifact: **Hotspot-Debug-APK-${GITHUB_RUN_NUMBER}**"
           } >> "$GITHUB_STEP_SUMMARY"
