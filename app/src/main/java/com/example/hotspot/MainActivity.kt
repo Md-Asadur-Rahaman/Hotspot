@@ -365,13 +365,26 @@ class MainActivity : FragmentActivity() {
                             // preserves SDP-before-ICE ordering while TCP writes stay serialized.
                             val queued = callSignalChannel.trySend(signal)
                             if (queued.isFailure) {
-                                runOnUiThread { callUiStatus = "Call signaling queue is unavailable." }
+                                runOnUiThread {
+                                    callUiStatus = "Call signaling queue is unavailable."
+                                    callUiVisible = false
+                                    callManager?.hangUp(notifyPeer = false)
+                                    stopCallForegroundService()
+                                }
                             }
                         },
                         onState = { message ->
                             runOnUiThread {
                                 callUiStatus = message
-                                if (message == "Call ended" || message == "Call declined") {
+                                val terminalCallState = message == "Call ended" ||
+                                    message == "Call declined" ||
+                                    message.startsWith("ICE failed:") ||
+                                    message.startsWith("Peer connection failed") ||
+                                    message.contains("could not start", ignoreCase = true) ||
+                                    message.contains("initialization failed", ignoreCase = true) ||
+                                    message.contains("playback error", ignoreCase = true) ||
+                                    message.contains("Microphone error", ignoreCase = true)
+                                if (terminalCallState) {
                                     callUiVisible = false
                                     stopCallForegroundService()
                                 }
@@ -668,7 +681,12 @@ class MainActivity : FragmentActivity() {
             LaunchedEffect(callSignalChannel) {
                 for (signal in callSignalChannel) {
                     runCatching { sendEvent(signal, client, server, database) }
-                        .onFailure { callUiStatus = "Call signaling error: ${it.message}" }
+                        .onFailure {
+                            callUiStatus = "Call signaling error: ${it.message}"
+                            callUiVisible = false
+                            callManager?.hangUp(notifyPeer = false)
+                            stopCallForegroundService()
+                        }
                 }
             }
 
