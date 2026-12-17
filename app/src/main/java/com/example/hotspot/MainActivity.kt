@@ -36,11 +36,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -89,6 +91,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.produceState
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -266,6 +271,19 @@ class MainActivity : FragmentActivity() {
                     database.dao().messages("local-peer").collect { value = it }
                 } else {
                     value = emptyList()
+                }
+            }
+            // Keep the chat anchored to the newest message when opening Chat,
+            // receiving/sending a message, or showing the software keyboard.
+            val chatListState = rememberLazyListState()
+            val density = LocalDensity.current
+            val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+
+            LaunchedEffect(tab, messages.size, isImeVisible) {
+                if (tab == 1 && messages.isNotEmpty()) {
+                    // A single effect avoids competing scroll animations when a message
+                    // arrives at the same moment that the keyboard opens.
+                    chatListState.animateScrollToItem(messages.lastIndex)
                 }
             }
             var username by remember { mutableStateOf(settings.username) }
@@ -912,9 +930,10 @@ class MainActivity : FragmentActivity() {
                     },
                 ) { padding ->
                     Column(
-                        Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp, vertical = 12.dp).then(
-                            if (tab == 1) Modifier else Modifier.verticalScroll(rememberScrollState())
-                        ),
+                        Modifier.fillMaxSize()
+                            .padding(padding)
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .then(if (tab == 1) Modifier.imePadding() else Modifier.verticalScroll(rememberScrollState())),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Surface(
@@ -1166,7 +1185,8 @@ class MainActivity : FragmentActivity() {
                                     }
                                 }
                                 LazyColumn(
-                                    Modifier.weight(1f).fillMaxWidth(),
+                                    state = chatListState,
+                                    modifier = Modifier.weight(1f).fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(7.dp)
                                 ) {
                                     items(messages, key = { it.id }) { message ->
