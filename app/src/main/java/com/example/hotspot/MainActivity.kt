@@ -1590,10 +1590,25 @@ class MainActivity : FragmentActivity() {
                                                         Text(peer.host.ifBlank { "IP not saved" }, style = MaterialTheme.typography.bodySmall,
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                     }
-                                                    if (peer.host.isNotBlank()) TextButton(onClick = {
-                                                        hostAddress = peer.host
-                                                        tab = 0
-                                                    }) { Text("Use IP") }
+                                                    TextButton(
+                                                        enabled = peer.host.isNotBlank() && server == null,
+                                                        onClick = {
+                                                            hostAddress = peer.host
+                                                            hostPort = peer.portOrDefault()
+                                                            tab = 0
+                                                            scope.launch {
+                                                                runCatching {
+                                                                    connectToHostIp(
+                                                                        peer.host,
+                                                                        peer.portOrDefault(),
+                                                                        peer.username
+                                                                    )
+                                                                }.onFailure { failure ->
+                                                                    status = "${peer.username} এর সাথে সংযোগ ব্যর্থ: ${failure.message ?: "Unknown error"}"
+                                                                }
+                                                            }
+                                                        }
+                                                    ) { Text("Connect") }
                                                 }
                                             }
                                         }
